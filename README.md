@@ -14,6 +14,7 @@ fork's [Elastic License 2.0](integrations/val26/LICENSE.md).
 | `integrations/val26/` | Patch for the VAL26 frontend fork |
 | `demo/` | Mock Spectra server and synthetic gameplay sequence |
 | `examples/` | Sample manual roster |
+| `deploy/windows/` | Observer-PC launcher and vMix LAN proxy example |
 
 For contributor and agent handoff, see [AGENTS.md](AGENTS.md) and the
 [engineering guide](docs/architecture.md).
@@ -23,6 +24,9 @@ working files. Put local checkouts under `work/` and captures under `recordings/
 or `captures/`.
 
 ## Reader setup
+
+For running the reader on the same Windows PC as VALORANT and rendering in vMix
+on a second PC, follow the [Windows and vMix setup](docs/windows-vmix.md).
 
 Python 3, OpenCV, NumPy, and Tesseract are required for OCR. Install Tesseract with
 its English language data and shared library separately. On Windows, the live

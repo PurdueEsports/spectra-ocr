@@ -1,0 +1,15 @@
+# Run from the Spectra OCR repository root.
+# Default to local access until the operator selects a production LAN address.
+http://:8080 {
+	bind {$SPECTRA_LAN_IP:127.0.0.1}
+
+	handle /events {
+		reverse_proxy 127.0.0.1:{$SPECTRA_RELAY_PORT:8765}
+	}
+
+	handle {
+		root * "{$SPECTRA_FRONTEND_DIST:./work/Spectra-Frontend-VAL26/dist/spectra-frontend/browser}"
+		try_files {path} /index.html
+		file_server
+	}
+}

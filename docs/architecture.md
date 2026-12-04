@@ -28,8 +28,9 @@ flowchart LR
 
 ## Capture and recognition
 
-The live reader accepts an OpenCV camera index or a video path. For camera input,
-`time` is elapsed monotonic time since capture started. For video input it is the
+The live reader accepts an OpenCV camera index, a video path, or a Windows
+DXcam display index via `--desktop`. For camera and desktop input, `time` is
+elapsed monotonic time since capture started. For video input it is the
 frame index divided by the reported FPS. This assumes a constant frame rate for
 recorded timing.
 

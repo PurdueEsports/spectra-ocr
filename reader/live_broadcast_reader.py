@@ -1,25 +1,35 @@
-"""Replay or read a capture-device feed. Emit event and scoreboard JSON lines."""
+"""Read an observer recording, capture device, or Windows desktop and emit JSON lines."""
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import ctypes as C
 from ctypes.util import find_library
 import json
+import os
 from pathlib import Path
 import re
+import sys
 import time
 
 import cv2
 import numpy as np
 
 from extract_broadcast_frame import FORMATS, REFERENCE, extract, match_icon, template_masks
+from windows_capture import DesktopCapture, dxcam_module
 
 
 class PersistentOCR:
     """Own one libtesseract engine for the life of the reader."""
 
     def __init__(self, library, tessdata, language):
-        self.lib = C.CDLL(library or find_library("tesseract") or "libtesseract.so")
+        if sys.platform == "win32":
+            if not library:
+                raise RuntimeError("On Windows, supply --tesseract-library with the path to the Tesseract DLL")
+            dll = Path(library).resolve(strict=True)
+            with os.add_dll_directory(str(dll.parent)):
+                self.lib = C.CDLL(str(dll))
+        else:
+            self.lib = C.CDLL(library or find_library("tesseract") or "libtesseract.so")
         signatures = {
             "Create": (C.c_void_p, []),
             "Init3": (C.c_int, [C.c_void_p, C.c_char_p, C.c_char_p]),
@@ -36,6 +46,7 @@ class PersistentOCR:
             function.restype, function.argtypes = result, args
             setattr(self, name, function)
         self.lib.TessDeleteText.argtypes = [C.c_void_p]
+        self.lib.TessDeleteText.restype = None
         self.handle = self.Create()
         if self.Init3(self.handle, str(tessdata).encode() if tessdata else None, language.encode()):
             self.close()
@@ -443,9 +454,14 @@ class PurdueBoardDetector:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source", help="Video, image, or capture-device index")
-    parser.add_argument("--assets", required=True, type=Path)
-    parser.add_argument("--spike-template", required=True, type=Path)
+    parser.add_argument("source", nargs="?", help="Video, image, or capture-device index")
+    parser.add_argument("--desktop", type=int, metavar="DISPLAY", help="Capture a Windows display by DXcam output index")
+    parser.add_argument("--adapter", type=int, default=0, help="DXcam graphics adapter index")
+    parser.add_argument("--capture-fps", type=int, default=60, help="Windows desktop capture polling rate")
+    parser.add_argument("--list-displays", action="store_true", help="List Windows DXcam adapters and displays")
+    parser.add_argument("--check-capture", action="store_true", help="Report the selected Windows display's frame dimensions")
+    parser.add_argument("--assets", type=Path)
+    parser.add_argument("--spike-template", type=Path)
     parser.add_argument("--layout", choices=("broadcast", "purdue"), default="purdue")
     parser.add_argument("--events-only", action="store_true", help="Replay the fast event checks without OCR")
     parser.add_argument("--scoreboard-hz", type=float, default=4)
@@ -456,27 +472,75 @@ def main():
     parser.add_argument("--kill-names", action="store_true", help="Read victim names from confirmed supported kill-feed rows")
     parser.add_argument("--round-wins", action="store_true", help="Read score increments from the standard 1080p observer HUD")
     args = parser.parse_args()
+    if args.list_displays:
+        try:
+            dxcam = dxcam_module()
+            print(dxcam.device_info(), file=sys.stderr)
+            print(dxcam.output_info(), file=sys.stderr)
+        except (RuntimeError, OSError) as error:
+            parser.error(str(error))
+        return
+    if (args.source is None) == (args.desktop is None):
+        parser.error("Choose one input: a video/device source or --desktop DISPLAY")
+    if args.desktop is not None and (args.desktop < 0 or args.adapter < 0 or args.capture_fps < 1):
+        parser.error("Desktop capture requires nonnegative adapter and display indexes and a positive FPS")
+    if args.check_capture and args.desktop is None:
+        parser.error("--check-capture requires --desktop")
+    if not args.check_capture and (args.assets is None or args.spike_template is None):
+        parser.error("--assets and --spike-template are required to read gameplay")
     if args.scoreboard_hz <= 0:
         parser.error("--scoreboard-hz must be positive")
 
-    templates = (template_masks(args.assets / "weapons", "Killfeed"),
-                 template_masks(args.assets / "shields", ""),
-                 template_masks(args.assets / "roundWinReason", ""))
-    fast = FastEvents(args.spike_template, templates[0], args.layout)
-    detector = PurdueBoardDetector() if args.layout == "purdue" and not args.events_only else None
-    reader = None if args.events_only else PersistentOCR(args.tesseract_library, args.tessdata, args.language)
-    event_ocr = PersistentOCR(args.tesseract_library, args.tessdata, args.language) if args.round_wins or args.kill_names else None
-    rounds = RoundWinDetector(event_ocr) if event_ocr is not None and args.round_wins else None
-    health = HudHealthBars() if args.health_bars else None
-    capture = cv2.VideoCapture(int(args.source) if args.source.isdecimal() else args.source)
-    is_device = args.source.isdecimal()
-    if not capture.isOpened():
-        if reader is not None:
-            reader.close()
+    reader = event_ocr = capture = None
+    try:
+        if args.desktop is not None:
+            capture = DesktopCapture(args.adapter, args.desktop, args.capture_fps)
+            _, initial_frame = capture.read()
+            height, width = initial_frame.shape[:2]
+            if not 1.74 <= width / height <= 1.81:
+                parser.error(f"Desktop capture is {width}x{height}; select a 16:9 display for the calibrated HUD")
+            if initial_frame.max() == 0:
+                parser.error("Desktop capture returned an all-black frame. Check the display and window mode")
+            print(f"Capturing desktop {args.adapter}:{args.desktop} at {width}x{height} "
+                  f"(up to {args.capture_fps} FPS)", file=sys.stderr)
+            if args.check_capture:
+                return
+            is_live, fps = True, args.capture_fps
+        else:
+            is_live = args.source.isdecimal()
+            capture = cv2.VideoCapture(int(args.source) if is_live else args.source)
+            if not capture.isOpened():
+                parser.error(f"Cannot open source: {args.source}")
+            fps = capture.get(cv2.CAP_PROP_FPS) or 30
+
+        templates = (
+            template_masks(args.assets / "weapons", "Killfeed"),
+            template_masks(args.assets / "shields", ""),
+            template_masks(args.assets / "roundWinReason", ""),
+        )
+        if not templates[0]:
+            parser.error(f"No weapon templates found under {args.assets / 'weapons'}")
+        fast = FastEvents(args.spike_template, templates[0], args.layout)
+        detector = PurdueBoardDetector() if args.layout == "purdue" and not args.events_only else None
+        if not args.events_only:
+            reader = PersistentOCR(args.tesseract_library, args.tessdata, args.language)
+        if args.round_wins or args.kill_names:
+            event_ocr = PersistentOCR(args.tesseract_library, args.tessdata, args.language)
+        rounds = RoundWinDetector(event_ocr) if args.round_wins else None
+        health = HudHealthBars() if args.health_bars else None
+        read_frames(args, capture, is_live, fps, reader, event_ocr, rounds, health, fast, detector, templates)
+    except (RuntimeError, OSError, IndexError, ValueError) as error:
+        parser.error(str(error))
+    finally:
+        if capture is not None:
+            capture.release()
         if event_ocr is not None:
             event_ocr.close()
-        parser.error(f"Cannot open source: {args.source}")
-    fps = capture.get(cv2.CAP_PROP_FPS) or 30
+        if reader is not None:
+            reader.close()
+
+
+def read_frames(args, capture, is_live, fps, reader, event_ocr, rounds, health, fast, detector, templates):
     started = time.monotonic()
     next_board = 0.0
     frame_number = 0
@@ -489,66 +553,58 @@ def main():
 
     pending = None
     board_visible = None
-    try:
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            while True:
-                ok, frame = capture.read()
-                if not ok:
-                    break
-                timestamp = time.monotonic() - started if is_device else frame_number / fps
-                frame_number += 1
-                for event in fast.scan(frame, timestamp):
-                    box = event.get("victim_crop_1080p")
-                    if args.kill_names and event_ocr is not None and box:
-                        height, width = frame.shape[:2]
-                        left, top, right, bottom = (
-                            round(value * (width / 1920 if i % 2 == 0 else height / 1080))
-                            for i, value in enumerate(box)
-                        )
-                        result = event_ocr.read("kill_victim", frame[top:bottom, left:right], "name")
-                        if result["value"] is not None:
-                            event.update(victim=result["value"], victim_review=result["review"])
-                    print(json.dumps({"time": timestamp, **event}), flush=True)
-                if rounds is not None:
-                    result = rounds.scan(frame, timestamp)
-                    if result is not None:
-                        print(json.dumps({"time": timestamp, **result}), flush=True)
-                        if fast.planted:
-                            fast.planted = False
-                            fast.spike_seen = 0
-                            print(json.dumps({"time": timestamp, "type": "planted_indicator_cleared",
-                                              "source": "round_won"}), flush=True)
-                if health is not None:
-                    result = health.scan(frame, timestamp)
-                    if result is not None:
-                        print(json.dumps({"time": timestamp, **result}), flush=True)
-                if args.events_only:
-                    continue
-                offset = detector.locate(frame) if detector else (0, 0)
-                visible = offset is not None
-                if detector and visible != board_visible:
-                    board_visible = visible
-                    print(json.dumps({"time": timestamp, "type": "scoreboard_visibility",
-                                      "visible": visible}), flush=True)
-                if pending is not None and pending.done():
-                    result = pending.result()
-                    if visible:
-                        print(json.dumps(result), flush=True)
-                    pending = None
-                if visible and pending is None and timestamp >= next_board:
-                    next_board = timestamp + 1 / args.scoreboard_hz
-                    pending = pool.submit(run_scoreboard, frame, timestamp, offset)
-            if pending is not None:
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        while True:
+            ok, frame = capture.read()
+            if not ok:
+                break
+            timestamp = time.monotonic() - started if is_live else frame_number / fps
+            frame_number += 1
+            for event in fast.scan(frame, timestamp):
+                box = event.get("victim_crop_1080p")
+                if args.kill_names and event_ocr is not None and box:
+                    height, width = frame.shape[:2]
+                    left, top, right, bottom = (
+                        round(value * (width / 1920 if i % 2 == 0 else height / 1080))
+                        for i, value in enumerate(box)
+                    )
+                    result = event_ocr.read("kill_victim", frame[top:bottom, left:right], "name")
+                    if result["value"] is not None:
+                        event.update(victim=result["value"], victim_review=result["review"])
+                print(json.dumps({"time": timestamp, **event}), flush=True)
+            if rounds is not None:
+                result = rounds.scan(frame, timestamp)
+                if result is not None:
+                    print(json.dumps({"time": timestamp, **result}), flush=True)
+                    if fast.planted:
+                        fast.planted = False
+                        fast.spike_seen = 0
+                        print(json.dumps({"time": timestamp, "type": "planted_indicator_cleared",
+                                          "source": "round_won"}), flush=True)
+            if health is not None:
+                result = health.scan(frame, timestamp)
+                if result is not None:
+                    print(json.dumps({"time": timestamp, **result}), flush=True)
+            if args.events_only:
+                continue
+            offset = detector.locate(frame) if detector else (0, 0)
+            visible = offset is not None
+            if detector and visible != board_visible:
+                board_visible = visible
+                print(json.dumps({"time": timestamp, "type": "scoreboard_visibility",
+                                  "visible": visible}), flush=True)
+            if pending is not None and pending.done():
                 result = pending.result()
-                if board_visible is not False:
+                if visible:
                     print(json.dumps(result), flush=True)
-    finally:
-        capture.release()
-        if event_ocr is not None:
-            event_ocr.close()
-        if reader is not None:
-            reader.close()
-
+                pending = None
+            if visible and pending is None and timestamp >= next_board:
+                next_board = timestamp + 1 / args.scoreboard_hz
+                pending = pool.submit(run_scoreboard, frame, timestamp, offset)
+        if pending is not None:
+            result = pending.result()
+            if board_visible is not False:
+                print(json.dumps(result), flush=True)
 
 if __name__ == "__main__":
     main()

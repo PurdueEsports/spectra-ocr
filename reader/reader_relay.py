@@ -85,6 +85,7 @@ def main():
     parser.add_argument("--replay", type=Path, help="Replay a JSONL file per connection instead of reading stdin")
     parser.add_argument("--clip", help="Select a clip from a combined replay")
     parser.add_argument("--speed", type=float, default=1.0)
+    parser.add_argument("--stop-on-eof", action="store_true", help="Exit when the live reader closes stdin")
     args = parser.parse_args()
     if args.speed <= 0:
         parser.error("--speed must be positive")
@@ -155,7 +156,12 @@ def main():
 
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     if replay is None:
-        threading.Thread(target=feed.read_stdin, daemon=True).start()
+        def run_live():
+            feed.read_stdin()
+            if args.stop_on_eof:
+                server.shutdown()
+
+        threading.Thread(target=run_live, daemon=True).start()
     try:
         print(f"Observer relay listening at http://127.0.0.1:{args.port}/events", file=sys.stderr)
         server.serve_forever()
