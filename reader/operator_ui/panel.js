@@ -5,6 +5,7 @@ let busy = false;
 let running = false;
 let savedPort = 8765;
 let review = null;
+let mapReady = false;
 
 function report(message, error = false) {
   messages.textContent = message;
@@ -29,6 +30,7 @@ function updateButtons() {
   element("start").disabled ||= running;
   element("stop").disabled ||= !running;
   element("capture").disabled ||= running;
+  element("map-choice").disabled = element("apply-map").disabled = busy || !mapReady;
 }
 
 function perform(action, description) {
@@ -54,6 +56,21 @@ function renderConfig(config) {
     configForm.elements.namedItem(key).value = value;
   }
   savedPort = config.relay_port;
+}
+
+async function loadCurrentMap() {
+  mapReady = false;
+  updateButtons();
+  const { map, options } = await request("/api/current-map");
+  const field = element("map-choice");
+  field.replaceChildren(new Option("Use Spectra map", ""),
+    ...options.map(name => new Option(name, name)));
+  field.value = map ?? "";
+  element("map-status").textContent = options.length
+    ? (map ? `Saved override: ${map}` : "Using the Spectra map.")
+    : "Set the VAL26 asset directory to load map choices.";
+  mapReady = true;
+  updateButtons();
 }
 
 function renderStatus(status) {
@@ -145,6 +162,15 @@ element("stop").addEventListener("click", perform(async () => {
   report("Reader stopped.");
 }, "Stopping reader…"));
 
+element("current-map").addEventListener("submit", perform(async () => {
+  const { map, sent } = await request("/api/current-map", {
+    map: element("map-choice").value || null,
+  });
+  const summary = map ? `Current map set to ${map}.` : "Using the Spectra map.";
+  element("map-status").textContent = summary;
+  report(sent ? summary : `${summary} Takes effect on the next reader start.`);
+}, "Updating current map…"));
+
 element("capture").addEventListener("click", perform(async () => {
   clearReview();
   showReview(await request("/api/capture", {}));
@@ -176,6 +202,7 @@ configForm.addEventListener("submit", perform(async () => {
   const config = Object.fromEntries(new FormData(configForm));
   for (const key of ["adapter", "display", "fps", "relay_port"]) config[key] = Number(config[key]);
   renderConfig(await request("/api/config", config));
+  await loadCurrentMap();
   clearReview();
   report("Settings saved for the next reader start.");
 }, "Saving settings…"));
@@ -188,5 +215,6 @@ async function refresh() {
   }
 }
 request("/api/config").then(renderConfig).catch(error => report(error.message, true));
+loadCurrentMap().catch(error => report(error.message, true));
 refresh();
 setInterval(refresh, 1500);

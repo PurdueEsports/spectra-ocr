@@ -34,6 +34,19 @@
     <ul id="checks"></ul>
   </section>
 
+  <section class="card">
+    <h2>Current map</h2>
+    <form id="current-map" class="toolbar">
+      <label>Map source
+        <select id="map-choice" disabled>
+          <option value="">Use Spectra map</option>
+        </select>
+      </label>
+      <button type="submit" id="apply-map" disabled>Apply map</button>
+      <output id="map-status" aria-live="polite"></output>
+    </form>
+  </section>
+
   <div class="columns">
     <section class="card">
       <h2>Agent select</h2>

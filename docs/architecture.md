@@ -122,6 +122,7 @@ can omit `time`.
 | `kill_feed_candidate` | Candidate weapon match. Purdue provides a slot, killer color, and victim crop; `--kill-names` can add `victim` and `victim_review`. A candidate may still lack a roster match. |
 | `approximate_health` | `left` and `right`, five slots each. Values are fractions from 0 to 1 or `null`. |
 | `reader_reset`, `roster` | Clears reader state or provides stable numeric IDs, names, agent asset keys, and the initial attacker team. See the [example roster](../examples/roster.json). |
+| `current_map` | Operator-selected current map asset name, or `map: null` to use the Spectra value. Independent of capture timestamps and gameplay resets. |
 
 In live mode the relay caches the latest board snapshot, HP state, round win,
 and spike state for new subscribers. It sends a reset and optional roster on
@@ -137,6 +138,11 @@ overlay URL includes a `reader` parameter. It still receives the standard Spectr
 data feed, which supplies series configuration, team graphics, and operator
 settings. The existing map-ban subscription remains in use. Reader telemetry
 then fills the current map's gameplay fields.
+
+The operator panel can override the current map on the relay stream. The relay
+replays the latest selection to new subscribers. VAL26 applies it to the match's
+`map` field, so the current slot and agent-select art can use it. The series
+map list, logos, and series score still come from the production feed.
 
 - **Roster mapping.** The local roster lists teams and players in HUD order.
   Health uses those slots. Scoreboard rows can reorder and are joined by a

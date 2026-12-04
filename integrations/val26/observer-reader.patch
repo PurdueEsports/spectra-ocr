@@ -116,7 +116,7 @@ index e3c35e5..01831be 100644
    killedPlayerNames: string[];
    abilities: {
 diff --git a/src/app/services/dataModel.service.ts b/src/app/services/dataModel.service.ts
-index a02836e..f749747 100644
+index a02836e..1c37c48 100644
 --- a/src/app/services/dataModel.service.ts
 +++ b/src/app/services/dataModel.service.ts
 @@ -1,4 +1,4 @@
@@ -133,12 +133,13 @@ index a02836e..f749747 100644
  
  @Injectable({
    providedIn: "root",
-@@ -15,7 +16,14 @@ export class DataModelService {
+@@ -15,7 +16,15 @@ export class DataModelService {
    protected config = inject(Config);
    protected translate = inject(TranslateService);
  
 +  private readonly reader = new ObserverReaderState();
 +  private productionMatch?: IMatchData;
++  private currentMap?: string;
 +  private readerConnection?: EventSource;
 +  private readerUrl = "";
 +  public readonly observerReaderEnabled = signal(false);
@@ -148,7 +149,7 @@ index a02836e..f749747 100644
      this.route.queryParams.subscribe((params) => {
        this.groupCode.set(((params["groupCode"] as string) || "").toUpperCase());
        this.sessionId.set(params["sessionId"] || "");
-@@ -27,6 +35,7 @@ export class DataModelService {
+@@ -27,6 +36,7 @@ export class DataModelService {
        document.documentElement.lang = this.language().replace("_", "-");
        this.hideAuxiliary.set(params["hideAuxiliary"] === "true");
        this.hideAuxiliaryText.set(params["hideAuxiliaryText"] === "true");
@@ -156,7 +157,7 @@ index a02836e..f749747 100644
      });
  
      if (this.route.firstChild && this.route.firstChild.firstChild) {
-@@ -66,7 +75,50 @@ export class DataModelService {
+@@ -66,7 +76,56 @@ export class DataModelService {
      if (typeof tempOverrides === "string") {
        data.tools.nameOverrides.overrides = this.jsonToMap(tempOverrides);
      }
@@ -171,6 +172,7 @@ index a02836e..f749747 100644
 +    this.readerConnection = undefined;
 +    this.readerUrl = url;
 +    this.reader.reset();
++    this.currentMap = undefined;
 +    this.observerReaderEnabled.set(false);
 +    this.refreshMatch();
 +    if (!url) return;
@@ -186,7 +188,10 @@ index a02836e..f749747 100644
 +      if (this.readerConnection !== connection) return;
 +      try {
 +        const event = JSON.parse(data) as ReaderEvent;
-+        if (this.reader.receive(event, this.productionMatch ?? initialMatchData)) {
++        if (event.type === "current_map") {
++          this.currentMap = event.map ?? undefined;
++          this.refreshMatch();
++        } else if (this.reader.receive(event, this.productionMatch ?? initialMatchData)) {
 +          this.observerReaderEnabled.set(true);
 +          this.refreshMatch();
 +        }
@@ -197,6 +202,7 @@ index a02836e..f749747 100644
 +    connection.onerror = () => {
 +      if (this.readerConnection !== connection) return;
 +      this.reader.reset();
++      this.currentMap = undefined;
 +      this.observerReaderEnabled.set(false);
 +      this.refreshMatch();
 +    };
@@ -204,16 +210,17 @@ index a02836e..f749747 100644
 +
 +  private refreshMatch() {
 +    const base = this.productionMatch ?? initialMatchData;
-+    this.match.set(this.observerReaderEnabled() ? this.reader.merge(base) : base);
++    const match = this.observerReaderEnabled() ? this.reader.merge(base) : base;
++    this.match.set(this.currentMap === undefined ? match : { ...match, map: this.currentMap });
    }
  
    private jsonToMap(json: string): Map<string, string> {
 diff --git a/src/app/services/observer-reader.ts b/src/app/services/observer-reader.ts
 new file mode 100644
-index 0000000..78a5061
+index 0000000..721384b
 --- /dev/null
 +++ b/src/app/services/observer-reader.ts
-@@ -0,0 +1,433 @@
+@@ -0,0 +1,434 @@
 +import type { IMatchData, IPlayerData, IRoundReason } from "./Types";
 +
 +type Side = "attack" | "defense";
@@ -246,6 +253,7 @@ index 0000000..78a5061
 +export type ReaderEvent = { time?: number } & (
 +  | { type: "roster"; roster: ReaderRoster }
 +  | { type: "reader_reset" }
++  | { type: "current_map"; map: string | null }
 +  | { type: "scoreboard"; data: Snapshot }
 +  | { type: "approximate_health"; left: (number | null)[]; right: (number | null)[] }
 +  | {

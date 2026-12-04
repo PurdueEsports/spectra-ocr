@@ -38,12 +38,15 @@ class LiveFeed:
         with self.mutex:
             self.sequence += 1
             kind = event.get("type")
-            if kind in ("scoreboard", "approximate_health", "round_won"):
+            if kind in ("scoreboard", "approximate_health", "round_won", "current_map"):
                 self.latest[kind] = self.sequence, event
             elif kind in ("spike_planted", "planted_indicator_cleared"):
                 self.latest["spike"] = self.sequence, event
             elif kind == "reader_reset":
+                current_map = self.latest.get("current_map")
                 self.latest.clear()
+                if current_map is not None:
+                    self.latest["current_map"] = current_map
             for subscriber in list(self.subscribers):
                 try:
                     subscriber.put_nowait(event)

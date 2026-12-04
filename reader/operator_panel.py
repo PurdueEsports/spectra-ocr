@@ -47,6 +47,7 @@ class ReaderSession:
     def __init__(self):
         self.reader = self.relay = None
         self.lock = Lock()
+        self.relay_input = Lock()
         self.counts = Counter()
         self.logs = deque(maxlen=60)
         self.events = deque(maxlen=12)
@@ -58,7 +59,7 @@ class ReaderSession:
     def running(self):
         return any(process is not None and process.poll() is None for process in (self.reader, self.relay))
 
-    def start(self, config):
+    def start(self, config, current_map):
         if self.running():
             raise ValueError("A reader session is already running")
         paths = {key: project_path(config[key]) for key in ("assets", "spike_template", "roster")}
@@ -91,6 +92,8 @@ class ReaderSession:
             self.stopped_by_operator = False
         self.relay = subprocess.Popen(relay_command, env=env, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
+            if current_map is not None:
+                self.send_current_map(current_map)
             self.reader = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         except OSError:
             self.stop(operator_requested=False)
@@ -105,8 +108,23 @@ class ReaderSession:
                 with self.lock:
                     self.logs.append(f"{label} | {line.decode(errors='replace').strip()}")
 
+    def send_current_map(self, name):
+        relay = self.relay
+        if relay is None or relay.poll() is not None:
+            return False
+        line = (json.dumps({"type": "current_map", "map": name}) + "\n").encode("utf-8")
+        try:
+            with self.relay_input:
+                if relay.stdin.closed:
+                    return False
+                relay.stdin.write(line)
+                relay.stdin.flush()
+        except OSError:
+            return False
+        return True
+
     def forward(self, reader, relay):
-        with reader.stdout as incoming, relay.stdin as outgoing:
+        with reader.stdout as incoming:
             try:
                 for line in incoming:
                     try:
@@ -115,8 +133,9 @@ class ReaderSession:
                         with self.lock:
                             self.logs.append("reader | skipped invalid JSON output")
                         continue
-                    outgoing.write(line)
-                    outgoing.flush()
+                    with self.relay_input:
+                        relay.stdin.write(line)
+                        relay.stdin.flush()
                     kind = event["type"]
                     with self.lock:
                         self.counts[kind] += 1
@@ -136,6 +155,12 @@ class ReaderSession:
             except (BrokenPipeError, OSError):
                 if reader.poll() is None:
                     reader.terminate()
+            finally:
+                with self.relay_input:
+                    try:
+                        relay.stdin.close()
+                    except OSError:
+                        pass
 
     def stop(self, operator_requested=True):
         self.stopped_by_operator = operator_requested
@@ -172,6 +197,7 @@ class Operator:
         self.workspace = workspace
         workspace.mkdir(parents=True, exist_ok=True)
         self.settings = workspace / "settings.json"
+        self.map_settings = workspace / "current-map.json"
         self.preview = workspace / "agent-select.png"
         self.session = ReaderSession()
         self.operation = Lock()
@@ -180,6 +206,27 @@ class Operator:
             **DEFAULTS,
             **(json.loads(self.settings.read_text(encoding="utf-8")) if self.settings.exists() else {}),
         }
+        self.current_map = json.loads(self.map_settings.read_text(encoding="utf-8")) if self.map_settings.exists() else None
+
+    def map_options(self):
+        maps = project_path(self.config["assets"]) / "maps"
+        return sorted(path.stem for path in (maps / "wide").glob("*.webp")
+                      if (maps / "tall" / path.name).is_file())
+
+    def map_status(self):
+        return {"map": self.current_map, "options": self.map_options()}
+
+    def save_current_map(self, data):
+        if not isinstance(data, dict) or "map" not in data:
+            raise ValueError("Choose a current map or Use Spectra map")
+        name = data["map"]
+        if name is not None and name not in self.map_options():
+            raise ValueError("Choose a map from the configured VAL26 assets")
+        temporary = self.map_settings.with_suffix(".tmp")
+        temporary.write_text(json.dumps(name) + "\n", encoding="utf-8")
+        temporary.replace(self.map_settings)
+        self.current_map = name
+        return {"map": name, "sent": self.session.send_current_map(name)}
 
     def save_settings(self, data):
         if not isinstance(data, dict) or data.keys() != DEFAULTS.keys():
@@ -330,6 +377,9 @@ def make_handler(panel):
             if path == "/api/config":
                 self.json_response(panel.config)
                 return
+            if path == "/api/current-map":
+                self.json_response(panel.map_status())
+                return
             static = {
                 "/": (UI / "index.html", "text/html; charset=utf-8"),
                 "/panel.css": (UI / "panel.css", "text/css; charset=utf-8"),
@@ -370,6 +420,8 @@ def make_handler(panel):
                 data = json.loads(self.rfile.read(size)) if size else {}
                 if path == "/api/config":
                     self.json_response(panel.save_settings(data))
+                elif path == "/api/current-map":
+                    self.json_response(panel.save_current_map(data))
                 elif path == "/api/check":
                     self.json_response(panel.check())
                 elif path == "/api/capture":
@@ -377,7 +429,7 @@ def make_handler(panel):
                 elif path == "/api/roster":
                     self.json_response(panel.save_roster(data))
                 elif path == "/api/start":
-                    panel.session.start(panel.config)
+                    panel.session.start(panel.config, panel.current_map)
                     self.json_response(panel.session.status())
                 elif path == "/api/stop":
                     panel.session.stop()
