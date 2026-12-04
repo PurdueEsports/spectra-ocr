@@ -1,0 +1,187 @@
+# Spectra OCR engineering guide
+
+The reader turns a VALORANT observer frame into gameplay observations. The VAL26
+frontend combines them with the production configuration from Spectra. The
+reader uses pixels and a manually ordered roster. It currently makes no Riot
+API calls.
+
+## Data flow
+
+```mermaid
+flowchart LR
+    Capture["Observer capture or video"] --> Reader["OpenCV and Tesseract reader"]
+    Reader -->|"JSONL on stdout"| Relay["Loopback SSE relay"]
+    Roster["Optional manual roster"] --> Relay
+    Relay -->|"Reader events"| Merge["VAL26 ObserverReaderState"]
+    Spectra["Spectra Client and Server"] -->|"Teams, branding, and series state"| Merge
+    Merge --> Overlay["VAL26 match overlay"]
+    Veto["Spectra map-ban socket"] --> Overlay
+```
+
+| File | What to look for |
+| --- | --- |
+| [`reader/live_broadcast_reader.py`](../reader/live_broadcast_reader.py) | Capture loop, scoreboard scheduling, persistent OCR, and time-sensitive event detectors |
+| [`reader/extract_broadcast_frame.py`](../reader/extract_broadcast_frame.py) | Crop coordinates, field formats, weapon and armor masks, and round-history icons |
+| [`reader/reader_relay.py`](../reader/reader_relay.py) | Roster validation, live fan-out, and timed replay via Server-Sent Events |
+| [`integrations/val26/observer-reader.patch`](../integrations/val26/observer-reader.patch) | Frontend subscription, state merge, and display changes |
+| [`demo/server.cjs`](../demo/server.cjs) | Mock Spectra Socket.IO server, timed reader events, and demo HTTP routes |
+
+## Capture and recognition
+
+The live reader accepts an OpenCV camera index or a video path. For camera input,
+`time` is elapsed monotonic time since capture started. For video input it is the
+frame index divided by the reported FPS. This assumes a constant frame rate for
+recorded timing.
+
+- **Scoreboard.** The Purdue layout finds the board header with a Laplacian
+  template match and passes the measured offset into the crop reader. It
+  schedules at most one OCR job at a time, with `--scoreboard-hz` as an upper
+  limit. Once the header is gone, the reader stops publishing scoreboard
+  snapshots. The older `broadcast` layout uses fixed geometry without that
+  visibility gate. Its rows place attack on top. The Purdue layout places
+  defense on top. Changes to viewer settings or HUD layout can invalidate
+  those assumptions.
+- **Text and icons.** The live reader keeps Tesseract loaded, caches identical
+  cell masks, and retries low-confidence reads at another threshold. The
+  still-image tool uses a separate multi-pass OCR path, so its results can
+  differ. Equipment and round history use template matching against the
+  supplied Spectra assets. A detection's similarity and review flag describe
+  the reading. Neither is a calibrated probability.
+- **Fast events.** Spike and kill-feed detection run independently of Tab and
+  of the scoreboard worker. The spike detector confirms two consecutive
+  matches. In Purdue mode, the kill feed tracks a row across slots and waits
+  for four matching frames before emitting a candidate. Its weapon templates
+  are mirrored relative to the scoreboard. `--kill-names` attempts victim OCR
+  on the event crop. For these checks without scheduling scoreboard OCR, use
+  `--events-only`. The round-win and victim-name flags still use Tesseract.
+- **Round wins.** With `--round-wins`, a dedicated OCR engine samples the two
+  top-HUD score digits on an interval of roughly 50 ms. Three matching,
+  unflagged samples establish a score. A single-point increase emits
+  `round_won`. Larger jumps or resets reacquire a baseline without generating
+  a winner. The score detector identifies a win before the result banner
+  finishes animating.
+- **Health bars.** `--health-bars` samples each slot around 10 times per second
+  and confirms a changed value across consecutive samples. It returns fill
+  fractions in 10% steps. Missing or unreadable fill is `null` and supplies no
+  death information. Live snapshots omit the observed player's exact HP.
+
+Fast events can arrive before a scoreboard snapshot taken at an earlier time.
+Preserve the frame timestamps as they pass between the reader, relay, and overlay.
+
+## Event contract
+
+The stream is one JSON object per line. The relay sends each object as one
+`data:` message on loopback `/events`. Live messages have a `type` and a
+capture-time `time` field in seconds. Relay-generated roster and reset messages
+can omit `time`.
+
+| Event | Payload and interpretation |
+| --- | --- |
+| `scoreboard` | `data.hud`, `data.players`, and `data.round_history_candidates`. Text cells carry `value`, OCR `votes`, and `review`. Icon cells carry `value`, similarity-ranked `candidates`, and `review`. Unresolved values can be `null`. |
+| `scoreboard_visibility` | Boolean `visible`. Useful for checking Tab detection independently of the frontend's buy/combat phase. |
+| `round_won` | `previous_score` and `score` in HUD left/right order, `winner_display_side`, `completed_round`, and `source: "hud_score"`. This event contains the winning display side. The win reason can come later from the scoreboard. |
+| `spike_planted`, `planted_indicator_cleared` | Planted icon appearance and clearance. Clearance can be caused by a confirmed round win or the icon remaining absent. Use round-history evidence to distinguish a detonation from a defuse. |
+| `kill_feed_candidate` | Candidate weapon match. Purdue provides a slot, killer color, and victim crop; `--kill-names` can add `victim` and `victim_review`. A candidate may still lack a roster match. |
+| `approximate_health` | `left` and `right`, five slots each. Values are fractions from 0 to 1 or `null`. |
+| `reader_reset`, `roster` | Clears reader state or provides stable numeric IDs, names, agent asset keys, and the initial attacker team. See the [example roster](../examples/roster.json). |
+
+In live mode the relay caches the latest board snapshot, HP state, round win,
+and spike state for new subscribers. It sends a reset and optional roster on
+connection. Reconnects don't replay the full kill history. End of stdin resets
+the live feed. Replay mode starts each client at the beginning of the requested
+file or clip and schedules events by their capture times.
+
+## Frontend state and known limits
+
+The VAL26 patch adds `ObserverReaderState` in
+`src/app/services/observer-reader.ts`. `DataModelService` subscribes when the
+overlay URL includes a `reader` parameter. It still receives the standard Spectra
+data feed, which supplies series configuration, team graphics, and operator
+settings. The existing map-ban subscription remains in use. Reader telemetry
+then fills the current map's gameplay fields.
+
+- **Roster mapping.** The local roster lists teams and players in HUD order.
+  Health uses those slots. Scoreboard rows can reorder and are joined by a
+  unique normalized name or alias instead. The frontend can match names to
+  existing Spectra players, but needs the ordered roster to attach health to
+  HUD slots. No automatic Riot roster lookup is implemented.
+- **Player cards.** The adapter retains prior values when new OCR cells are
+  missing. It rejects impossible ult values and decreasing cumulative K/D/A.
+  Net buy spend is measured from the first readable credit balance in that
+  buy phase. Purchases before that read can't be recovered. Weapon and ult
+  values become stale when Tab stays closed.
+- **Phase.** Scoreboard clock readings of at least one minute imply combat.
+  After a confirmed end, a clock reset can move the overlay to the next buy
+  phase. An initial short clock with a configured roster is treated as buy.
+  Short clocks can also occur in late combat. The current clock samples come
+  through the Tab-open snapshot path, so closing Tab can stall phase
+  transitions even while other events arrive. A dedicated phase cue is the
+  next improvement for a single-observer setup.
+- **Rounds and history.** The frontend rejects scoreboard snapshots captured
+  before a confirmed round win and ignores repeated or older win events.
+  It accepts regulation history when the entries are complete, agree with
+  score totals, and fit the recorded side assignments. The Purdue extractor
+  currently locates only the first 12 history positions. The default round-win
+  display is generic. Overtime, automatic map reset, and automatic series
+  advancement are still unverified or unimplemented.
+- **Combat details.** An unambiguously matched victim can be marked dead.
+  Attacker identity and revive tracking are incomplete. The health bar uses
+  the estimated fill without a numeric HP label in reader mode. Per-player
+  ability charges aren't collected.
+
+## Validation
+
+Use the [README](../README.md) to set up dependencies and run the synthetic
+demo. The demo exercises the browser integration with fictional teams and a
+22-second sequence. It checks data wiring, while private recordings exercise OCR
+and geometry.
+
+### Recorded baselines
+
+Original clips are kept locally. Their extracted streams under `outputs/` are
+ignored by Git. On another checkout, use your own clips to reproduce the same
+cases and record the HUD profile, resolution, and frame rate.
+
+| Local replay | Expected result on the original clip |
+| --- | --- |
+| `tab-open-clip.jsonl` | Score remains 2–5. Purdue visibility becomes false at 42.0 s. No new scoreboard captures after Tab closes. |
+| `killfeed-calibration.jsonl` | Five visible kills, each emitted once. In order the weapon matches were Phantom, Phantom, Odin, Phantom, Bucky. Names in the calibration output were reviewed separately. |
+| `round-win-calibration.jsonl` | One plant at 11.267 s and one round win at 56.550 s, updating 7–9 to 8–9. Those were about 17 ms and 100 ms after the first visible cue in that replay. |
+| `health-bar-replay.jsonl` | Short red fill around 18.0 s reads as roughly 0.1. Unreadable slots remain `null`. |
+| `combined-reader-replay.jsonl` | The `clip` field selects `tab`, `kills`, or `combat` output with all detectors enabled. Use `reader_relay.py --replay` with `--clip` to replay one of them. |
+
+When refining a detector, include controls such as Tab closed, a row staying on
+screen, and a HUD hidden by a menu. Check misses, false positives, and duplicate
+events separately. For latency, measure the first visible HUD cue against the
+event's capture timestamp to compare replays. Measure from capture to the OBS
+output frame for the live 500 ms target. The recorded timings exclude OBS and
+don't establish live performance.
+
+Useful quick checks from the repository root:
+
+```bash
+python reader/live_broadcast_reader.py --help
+python reader/extract_broadcast_frame.py --help
+python reader/reader_relay.py --help
+node --check demo/server.cjs
+```
+
+### Updating the VAL26 patch
+
+Build and test in a local fork checkout at
+`3f82fd7b013f04ed84c2d20fece83f52ffd2560e`. Apply the existing patch to a clean
+checkout first, then edit the fork. If the patch creates files, use
+`git add -N` for those files so they appear in the diff. Regenerate the patch
+only after checking the diff contains the intended changes:
+
+```bash
+git -C work/Spectra-Frontend-VAL26 diff --check
+git -C work/Spectra-Frontend-VAL26 diff HEAD > integrations/val26/observer-reader.patch
+git -C work/Spectra-Frontend-VAL26 apply --reverse --check ../../integrations/val26/observer-reader.patch
+npm --prefix work/Spectra-Frontend-VAL26 run build
+```
+
+Also run `git apply --check` against a clean checkout at the pinned commit.
+Use the demo to verify the board-to-combat-to-buy transition, series branding
+during gameplay, and health bars without numeric labels. The demo and the
+frontend patch should use compatible reader event shapes.

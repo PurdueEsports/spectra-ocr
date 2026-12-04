@@ -1,0 +1,30 @@
+# Local captures, previous session artifacts, and dependency checkouts
+/work/
+/outputs/
+/recordings/
+/captures/
+*.mp4
+*.mkv
+*.mov
+*.webm
+*.avi
+
+# Python and Node
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+node_modules/
+dist/
+.angular/
+
+# Local config and OS metadata
+.env
+.env.*
+!.env.example
+/roster.local.json
+/reader-event*.jsonl
+*.log
+.DS_Store
+Thumbs.db

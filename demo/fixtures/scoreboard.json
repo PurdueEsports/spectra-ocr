@@ -1,0 +1,281 @@
+{
+  "players": [
+    {
+      "weapon": {
+        "value": "Classic"
+      },
+      "armor_icon": {
+        "value": "Heavy"
+      },
+      "ultimate": {
+        "value": "3/8"
+      },
+      "kills": {
+        "value": 8
+      },
+      "deaths": {
+        "value": 4
+      },
+      "assists": {
+        "value": 2
+      },
+      "credits": {
+        "value": 3100
+      },
+      "side": "defense"
+    },
+    {
+      "weapon": {
+        "value": "Stinger"
+      },
+      "armor_icon": {
+        "value": "Light"
+      },
+      "ultimate": {
+        "value": "READY"
+      },
+      "kills": {
+        "value": 6
+      },
+      "deaths": {
+        "value": 5
+      },
+      "assists": {
+        "value": 4
+      },
+      "credits": {
+        "value": 1750
+      },
+      "side": "defense"
+    },
+    {
+      "weapon": {
+        "value": "Sheriff"
+      },
+      "armor_icon": {
+        "value": "Light"
+      },
+      "ultimate": {
+        "value": "2/8"
+      },
+      "kills": {
+        "value": 5
+      },
+      "deaths": {
+        "value": 5
+      },
+      "assists": {
+        "value": 2
+      },
+      "credits": {
+        "value": 1600
+      },
+      "side": "defense"
+    },
+    {
+      "weapon": {
+        "value": "Stinger"
+      },
+      "armor_icon": {
+        "value": "Light"
+      },
+      "ultimate": {
+        "value": "6/8"
+      },
+      "kills": {
+        "value": 2
+      },
+      "deaths": {
+        "value": 5
+      },
+      "assists": {
+        "value": 3
+      },
+      "credits": {
+        "value": 1500
+      },
+      "side": "defense"
+    },
+    {
+      "weapon": {
+        "value": "Stinger"
+      },
+      "armor_icon": {
+        "value": "Heavy"
+      },
+      "ultimate": {
+        "value": "READY"
+      },
+      "kills": {
+        "value": 1
+      },
+      "deaths": {
+        "value": 6
+      },
+      "assists": {
+        "value": 3
+      },
+      "credits": {
+        "value": 1200
+      },
+      "side": "defense"
+    },
+    {
+      "weapon": {
+        "value": "Vandal"
+      },
+      "armor_icon": {
+        "value": "Heavy"
+      },
+      "ultimate": {
+        "value": "2/8"
+      },
+      "kills": {
+        "value": 10
+      },
+      "deaths": {
+        "value": 4
+      },
+      "assists": {
+        "value": 3
+      },
+      "credits": {
+        "value": 1000
+      },
+      "side": "attack"
+    },
+    {
+      "weapon": {
+        "value": "Vandal"
+      },
+      "armor_icon": {
+        "value": "Heavy"
+      },
+      "ultimate": {
+        "value": "READY"
+      },
+      "kills": {
+        "value": 7
+      },
+      "deaths": {
+        "value": 3
+      },
+      "assists": {
+        "value": 1
+      },
+      "credits": {
+        "value": 6900
+      },
+      "side": "attack"
+    },
+    {
+      "weapon": {
+        "value": "Vandal"
+      },
+      "armor_icon": {
+        "value": "Heavy"
+      },
+      "ultimate": {
+        "value": "4/8"
+      },
+      "kills": {
+        "value": 5
+      },
+      "deaths": {
+        "value": 6
+      },
+      "assists": {
+        "value": 4
+      },
+      "credits": {
+        "value": 4600
+      },
+      "side": "attack"
+    },
+    {
+      "weapon": {
+        "value": "Phantom"
+      },
+      "armor_icon": {
+        "value": "Heavy"
+      },
+      "ultimate": {
+        "value": "READY"
+      },
+      "kills": {
+        "value": 4
+      },
+      "deaths": {
+        "value": 4
+      },
+      "assists": {
+        "value": 2
+      },
+      "credits": {
+        "value": 3200
+      },
+      "side": "attack"
+    },
+    {
+      "weapon": {
+        "value": "Phantom"
+      },
+      "armor_icon": {
+        "value": "Heavy"
+      },
+      "ultimate": {
+        "value": "READY"
+      },
+      "kills": {
+        "value": 2
+      },
+      "deaths": {
+        "value": 4
+      },
+      "assists": {
+        "value": 1
+      },
+      "credits": {
+        "value": 3800
+      },
+      "side": "attack"
+    }
+  ],
+  "round_history_candidates": [
+    {
+      "round": 1,
+      "winner_display_row": "attack_row",
+      "reason": "kills"
+    },
+    {
+      "round": 2,
+      "winner_display_row": "attack_row",
+      "reason": "kills"
+    },
+    {
+      "round": 3,
+      "winner_display_row": "defense_row",
+      "reason": "defused"
+    },
+    {
+      "round": 4,
+      "winner_display_row": "attack_row",
+      "reason": "kills"
+    },
+    {
+      "round": 5,
+      "winner_display_row": "defense_row",
+      "reason": "defused"
+    },
+    {
+      "round": 6,
+      "winner_display_row": "attack_row",
+      "reason": "kills"
+    },
+    {
+      "round": 7,
+      "winner_display_row": "attack_row",
+      "reason": "kills"
+    }
+  ]
+}

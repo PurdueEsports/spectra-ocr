@@ -1,0 +1,267 @@
+"""Extract a single observer frame using the supplied broadcast layout.
+
+Requires Python, opencv-python-headless, numpy, and Tesseract with English data.
+Coordinates are calibrated to the sample and scaled to frames with the same framing.
+"""
+import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
+import re
+import subprocess
+
+import cv2
+import numpy as np
+
+REFERENCE = (1432, 807)
+ROW_Y = [264, 290, 315, 341, 366, 437, 462, 488, 514, 539]
+CELLS = {
+    "name": (478, 570), "ultimate": (628, 675), "kills": (701, 724),
+    "deaths": (731, 753), "assists": (761, 784), "credits": (925, 959),
+    "ping": (980, 1003),
+}
+FORMATS = {
+    "ultimate": r"READY|[0-9]{1,2}/[0-9]{1,2}",
+    "kills": r"[0-9]{1,2}", "deaths": r"[0-9]{1,2}", "assists": r"[0-9]{1,2}",
+    "credits": r"[0-9]{1,4}", "ping": r"[0-9]{1,3}", "number": r"[0-9]{1,3}",
+    "clock": r"[0-9]{1,2}:[0-5][0-9]", "hud_score": r"[0-9]{1,2}",
+}
+
+
+def read_text(crop, field):
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    gray = cv2.resize(gray, None, fx=6, fy=6, interpolation=cv2.INTER_CUBIC)
+    variants = ((145, 7), (165, 7), (130, 7), (155, 8))
+    readings = []
+    for threshold, page_mode in variants:
+        prepared = np.where(gray >= threshold, 0, 255).astype(np.uint8)
+        prepared = cv2.copyMakeBorder(prepared, 12, 12, 12, 12, cv2.BORDER_CONSTANT, value=255)
+        command = ["tesseract", "stdin", "stdout", "--psm", str(page_mode)]
+        if field in FORMATS:
+            command += ["-c", "tessedit_char_whitelist=0123456789,/:READY"]
+        result = subprocess.run(
+            command, input=cv2.imencode(".png", prepared)[1].tobytes(),
+            capture_output=True, check=True,
+        )
+        value = result.stdout.decode().strip()
+        if field in FORMATS:
+            value = re.sub(r"[\s,]", "", value).upper()
+            if not re.fullmatch(FORMATS[field], value):
+                continue
+        if value:
+            readings.append(value)
+    votes = Counter(readings)
+    if not votes:
+        return {"value": None, "votes": {}, "review": True}
+    value, count = votes.most_common(1)[0]
+    return {
+        "value": int(value) if value.isdecimal() and field in FORMATS else value,
+        "votes": dict(votes),
+        "review": count < 3 or len(votes) > 1,
+    }
+
+
+def template_masks(directory, suffix):
+    masks = {}
+    for path in sorted(directory.glob(f"*{suffix}.webp")):
+        image = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+        name = path.stem.removesuffix(suffix) if suffix else path.stem
+        if image is None or image.ndim != 3 or image.shape[2] != 4 or name in ("", "Unknown", "None"):
+            continue
+        mask = (image[:, :, 3] > 100).astype(np.uint8)
+        x, y, width, height = cv2.boundingRect(mask)
+        if width and height:
+            masks[name] = mask[y:y + height, x:x + width].astype(np.float32)
+    return masks
+
+
+def match_icon(mask, templates, widths, minimum=0.70, margin=0.05):
+    candidates = []
+    mask = mask.astype(np.float32)
+    for name, template in templates.items():
+        best = 0.0
+        for width in widths:
+            height = round(width * template.shape[0] / template.shape[1])
+            if not 2 <= height <= mask.shape[0] or width > mask.shape[1]:
+                continue
+            sprite = cv2.resize(template, (width, height))
+            score = cv2.matchTemplate(mask, sprite, cv2.TM_CCOEFF_NORMED).max()
+            best = max(best, float(score))
+        candidates.append((best, name))
+    top = sorted(candidates, reverse=True)[:3]
+    accept = bool(top and top[0][0] >= minimum and (len(top) == 1 or top[0][0] - top[1][0] >= margin))
+    return {
+        "value": top[0][1] if accept else None,
+        "candidates": [{"value": name, "similarity": round(score, 3)} for score, name in top],
+        "review": not accept,
+    }
+
+
+def extract(frame, assets, layout="broadcast", live_reader=None, loaded_templates=None, board_offset=(0, 0)):
+    height, width = frame.shape[:2]
+    sx, sy = width / REFERENCE[0], height / REFERENCE[1]
+
+    def crop(box):
+        l, t, r, b = box
+        return frame[round(t * sy):round(b * sy), round(l * sx):round(r * sx)]
+
+    def board_crop(box):
+        dx, dy = board_offset
+        l, t, r, b = box
+        return crop((l + dx, t + dy, r + dx, b + dy))
+
+    def icon(box, templates, widths, **confidence):
+        mask = board_crop(box).min(axis=2) > 175
+        return match_icon(mask, templates, sorted({max(1, round(w * sx)) for w in widths}), **confidence)
+
+    rows = ROW_Y
+    columns = CELLS
+    window = 8
+    top_side = "attack"
+    jobs = {}
+    hud = {
+        "attacker_score": ("number", (600, 19, 631, 47)),
+        "defender_score": ("number", (804, 19, 840, 47)),
+        "clock": ("clock", (691, 19, 745, 45)),
+        "observed_player": ("name", (84, 612, 154, 638)),
+        "observed_health": ("number", (430, 749, 487, 781)),
+        "observed_armor": ("number", (402, 757, 428, 774)),
+        "observed_weapon_text": ("name", (1315, 651, 1411, 665)),
+        "scoreboard_header": ("name", (425, 229, 1009, 250)),
+    }
+    if layout == "purdue":
+        # Project native calibration onto the extractor's shared coordinate space.
+        def normalized(box):
+            return tuple(v * (REFERENCE[0] / 2560 if i % 2 == 0 else REFERENCE[1] / 1440)
+                         for i, v in enumerate(box))
+
+        rows = [y * REFERENCE[1] / 1440 for y in (475, 521, 567, 612, 657, 780, 826, 871, 916, 961)]
+        columns = {key: (left * REFERENCE[0] / 2560, right * REFERENCE[0] / 2560)
+                   for key, (left, right) in {
+            "name": (852, 1050), "ultimate": (1122, 1208), "kills": (1253, 1289),
+            "deaths": (1310, 1342), "assists": (1364, 1392), "credits": (1644, 1713),
+            "ping": (1750, 1784),
+        }.items()}
+        top_side = "defense"
+        hud = {key: (kind, normalized(box)) for key, (kind, box) in {
+            "attacker_score": ("number", (828, 723, 854, 754)),
+            "defender_score": ("number", (828, 686, 854, 716)),
+            "observed_player": ("name", (154, 1094, 389, 1135)),
+            "observed_health": ("number", (770, 1340, 869, 1390)),
+            "observed_armor": ("number", (725, 1353, 757, 1385)),
+            "scoreboard_header": ("name", (824, 417, 1790, 449)),
+            "spike_hud_label": ("name", (2300, 811, 2399, 849)),
+            "clock": ("clock", (1231, 39, 1326, 87)),
+            "hud_left_score": ("hud_score", (1082, 42, 1115, 83)),
+            "hud_right_score": ("hud_score", (1449, 42, 1482, 83)),
+        }.items()}
+    for row, y in enumerate(rows):
+        for field, (left, right) in columns.items():
+            jobs[row, field] = (field, (left, y - window, right, y + window))
+    if live_reader is not None:
+        hud.pop("observed_health", None)
+    jobs.update(hud)
+
+    def run(job):
+        field, box = job
+        return read_text(crop(box), field)
+
+    if live_reader is None:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            text = dict(zip(jobs, pool.map(run, jobs.values())))
+    else:
+        board_fields = {"scoreboard_header"}
+        if layout == "purdue":
+            board_fields.update(("attacker_score", "defender_score"))
+        text = {}
+        for key, (field, box) in jobs.items():
+            select_crop = board_crop if isinstance(key, tuple) or key in board_fields else crop
+            text[key] = live_reader.read(key, select_crop(box), field)
+
+    weapons, shields, outcomes = loaded_templates or (
+        template_masks(assets / "weapons", "Killfeed"),
+        template_masks(assets / "shields", ""),
+        template_masks(assets / "roundWinReason", ""),
+    )
+    players = []
+    for row, y in enumerate(rows):
+        player = {field: text[row, field] for field in CELLS}
+        player["side"] = top_side if row < 5 else ("defense" if top_side == "attack" else "attack")
+        player["row"] = row + 1
+        player["weapon"] = icon((790, y - 12, 875, y + 11), weapons, range(15, 75))
+        player["armor_icon"] = icon(
+            (878, y - 9, 900, y + 9), shields, range(8, 18), minimum=0.67, margin=0.025,
+        )
+        players.append(player)
+
+    if layout == "purdue":
+        for field, fallback in (("attacker_score", "hud_right_score"),
+                                ("defender_score", "hud_left_score")):
+            if live_reader is not None:
+                text[field] = live_reader.resolve_score(field, text[fallback], text[field])
+            elif text[field]["value"] is None and text[fallback]["value"] is not None:
+                text[field] = dict(text[fallback], source=fallback)
+    round_history = []
+    attacker_score = text["attacker_score"]["value"]
+    defender_score = text["defender_score"]["value"]
+    # The sample uses standard 12-round halves. Calibrated centers exclude the halftime divider.
+    centers = [499, 515, 532, 548, 564, 580, 596, 613, 629, 645, 661, 677,
+               710, 726, 742, 758, 775, 791, 808, 824, 840, 856, 872, 888]
+    history_y = (("attack_row", 391), ("defense_row", 411))
+    if layout == "purdue":
+        centers = [x * REFERENCE[0] / 2560 for x in (890, 919, 948, 977, 1006, 1035, 1064, 1093, 1122, 1151, 1180, 1209)]
+        history_y = (("attack_row", 735 * REFERENCE[1] / 1440),
+                     ("defense_row", 703 * REFERENCE[1] / 1440))
+    if isinstance(attacker_score, int) and isinstance(defender_score, int):
+        for index, x in enumerate(centers[:attacker_score + defender_score]):
+            candidates = {}
+            for side, y in history_y:
+                b, g, r = cv2.split(board_crop((x - 7, y - 7, x + 8, y + 7)).astype(np.int16))
+                if side == "attack_row":
+                    mask = (r - g > 19) & (r - b > 7) & (r > 100)
+                else:
+                    mask = (g - r > 17) & (b - r > 10) & (g > 90)
+                candidates[side] = match_icon(
+                    mask, outcomes, sorted({max(1, round(w * sx)) for w in range(6, 14)}),
+                    minimum=0.52, margin=0.07,
+                )
+            accepted = [side for side, result in candidates.items() if result["value"]]
+            winner = accepted[0] if len(accepted) == 1 else None
+            round_history.append({
+                "round": index + 1,
+                "winner_display_row": winner,
+                "reason": candidates[winner]["value"] if winner else None,
+                "review": True,
+                "candidates": candidates,
+            })
+
+    return {
+        "frame": {"width": width, "height": height, "layout": layout},
+        "hud": {key: text[key] for key in hud},
+        "players": players,
+        "round_history_candidates": round_history,
+        "limitations": [
+            "Single frame, calibrated regions. OCR votes and icon similarities are not probabilities.",
+            "Round history matches are provisional and use display rows, not tournament team IDs.",
+            "Alive state, spike possession, agent identities, and round phase are not inferred.",
+        ],
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("image", type=Path)
+    parser.add_argument("--assets", required=True, type=Path, help="Spectra Frontend public/assets directory")
+    parser.add_argument("--layout", choices=("broadcast", "purdue"), default="broadcast")
+    args = parser.parse_args()
+    frame = cv2.imread(str(args.image))
+    if frame is None:
+        parser.error(f"Cannot read image: {args.image}")
+    if not (args.assets / "weapons").is_dir():
+        parser.error("The assets directory must contain Spectra's weapons subdirectory")
+    print(json.dumps(extract(frame, args.assets, args.layout), indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

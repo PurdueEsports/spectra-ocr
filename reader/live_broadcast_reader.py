@@ -1,0 +1,554 @@
+"""Replay or read a capture-device feed. Emit event and scoreboard JSON lines."""
+import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+import ctypes as C
+from ctypes.util import find_library
+import json
+from pathlib import Path
+import re
+import time
+
+import cv2
+import numpy as np
+
+from extract_broadcast_frame import FORMATS, REFERENCE, extract, match_icon, template_masks
+
+
+class PersistentOCR:
+    """Own one libtesseract engine for the life of the reader."""
+
+    def __init__(self, library, tessdata, language):
+        self.lib = C.CDLL(library or find_library("tesseract") or "libtesseract.so")
+        signatures = {
+            "Create": (C.c_void_p, []),
+            "Init3": (C.c_int, [C.c_void_p, C.c_char_p, C.c_char_p]),
+            "SetPageSegMode": (None, [C.c_void_p, C.c_int]),
+            "SetVariable": (C.c_int, [C.c_void_p, C.c_char_p, C.c_char_p]),
+            "SetImage": (None, [C.c_void_p, C.c_void_p] + [C.c_int] * 4),
+            "GetUTF8Text": (C.c_void_p, [C.c_void_p]),
+            "MeanTextConf": (C.c_int, [C.c_void_p]),
+            "Clear": (None, [C.c_void_p]),
+            "Delete": (None, [C.c_void_p]),
+        }
+        for name, (result, args) in signatures.items():
+            function = getattr(self.lib, "TessBaseAPI" + name)
+            function.restype, function.argtypes = result, args
+            setattr(self, name, function)
+        self.lib.TessDeleteText.argtypes = [C.c_void_p]
+        self.handle = self.Create()
+        if self.Init3(self.handle, str(tessdata).encode() if tessdata else None, language.encode()):
+            self.close()
+            raise RuntimeError("Tesseract could not load the requested language data")
+        self.cache = {}
+        self.scores = {}
+        self.calls = 0
+        self.cache_hits = 0
+
+    def close(self):
+        if self.handle:
+            self.Delete(self.handle)
+            self.handle = None
+
+    @staticmethod
+    def prepare(gray, threshold):
+        image = np.where(gray >= threshold, 0, 255).astype(np.uint8)
+        return cv2.copyMakeBorder(image, 12, 12, 12, 12, cv2.BORDER_CONSTANT, value=255)
+
+    def recognize(self, image, field, mode=7):
+        self.calls += 1
+        self.SetVariable(self.handle, b"tessedit_char_whitelist",
+                         b"0123456789,/:READY" if field in FORMATS else b"")
+        self.SetPageSegMode(self.handle, mode)
+        height, width = image.shape
+        self.SetImage(self.handle, image.ctypes.data, width, height, 1, image.strides[0])
+        pointer = self.GetUTF8Text(self.handle)
+        try:
+            value = C.string_at(pointer).decode().strip() if pointer else ""
+            confidence = self.MeanTextConf(self.handle)
+        finally:
+            if pointer:
+                self.lib.TessDeleteText(pointer)
+            self.Clear(self.handle)
+        if field in FORMATS:
+            value = re.sub(r"[\s,]", "", value).upper()
+            if not re.fullmatch(FORMATS[field], value):
+                value = ""
+        return value, confidence
+
+    def resolve_score(self, side, hud, board):
+        previous = self.scores.get(side)
+        candidate = hud["value"]
+        if candidate is None or hud["review"]:
+            candidate = board["value"] if not board["review"] else None
+        if candidate is not None and (previous is None or previous <= candidate <= previous + 1):
+            source = "hud" if candidate == hud["value"] and not hud["review"] else "scoreboard"
+            self.scores[side] = candidate
+            return dict(hud if source == "hud" else board, source=source)
+        return {"value": previous, "source": "last_confirmed" if previous is not None else None,
+                "review": True, "hud_candidate": hud["value"], "board_candidate": board["value"]}
+
+    def read(self, key, crop, field):
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        gray = cv2.resize(gray, None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC)
+        primary = self.prepare(gray, 220 if field in ("clock", "hud_score") else 145)
+        # Include a second threshold in the cache key so dim glyph changes
+        # that are absent from the primary mask still invalidate the cache.
+        secondary = self.prepare(gray, {"clock": 150, "hud_score": 205}.get(field, 130))
+        fingerprint = (primary.shape, primary.tobytes(), secondary.tobytes())
+        cached = self.cache.get(key)
+        if cached is not None and cached[0] == fingerprint:
+            self.cache_hits += 1
+            return cached[1]
+        value, confidence = self.recognize(primary, field, 8 if field == "hud_score" else 7)
+        readings = [value] if value else []
+        if not value or confidence < 80:
+            fallback_threshold = 190 if field == "hud_score" else 235 if field == "clock" else 165
+            for image, mode in ((secondary, 8 if field == "hud_score" else 7),
+                                (self.prepare(gray, fallback_threshold), 8)):
+                candidate, _ = self.recognize(image, field, mode)
+                if candidate:
+                    readings.append(candidate)
+        votes = Counter(readings)
+        value, agreement = votes.most_common(1)[0] if votes else (None, 0)
+        result = {
+            "value": int(value) if value and value.isdecimal() and field in FORMATS else value,
+            "votes": dict(votes),
+            "review": not value or len(votes) > 1 or (confidence < 80 and agreement < 2),
+        }
+        self.cache[key] = fingerprint, result
+        return result
+
+
+class FastEvents:
+    def __init__(self, spike_path, weapons, layout="broadcast"):
+        source = cv2.imread(str(spike_path), cv2.IMREAD_COLOR)
+        if source is None:
+            raise ValueError(f"Cannot read planted-spike template: {spike_path}")
+        mask = self.red(source).astype(np.uint8)
+        x, y, width, height = cv2.boundingRect(mask)
+        if not width or not height:
+            raise ValueError("Planted-spike template must contain the red icon")
+        self.spike = mask[y:y + height, x:x + width].astype(np.float32)
+        self.weapons = weapons
+        self.feed_weapons = {name: cv2.flip(mask, 1) for name, mask in weapons.items()}
+        self.spike_seen = 0
+        self.spike_missing = 0
+        self.planted = False
+        self.last_spike_seen = None
+        self.previous_feed = []
+        self.layout = layout
+        self.feed_tracks = []
+        self.frame_index = 0
+
+    @staticmethod
+    def red(image):
+        b, g, r = cv2.split(image.astype(np.int16))
+        return (r - g > 30) & (r - b > 25) & (r > 105)
+
+    @staticmethod
+    def feed_rows(frame):
+        # Normalize to 1080p only for event geometry. OCR uses native crops.
+        height, width = frame.shape[:2]
+        x0, y0 = round(width * .72), round(height * .075)
+        region = cv2.resize(frame[y0:round(height * .36), x0:], (538, 308))
+        b, g, r = cv2.split(region.astype(np.int16))
+        red = ((r - g > 24) & (r - b > 18) & (r > 110)).astype(np.uint8)
+        teal = ((g - r > 20) & (b - r > 10) & (g > 95)).astype(np.uint8)
+        kernel = np.ones((3, 9), np.uint8)
+        boxes = []
+        for color in (red, teal):
+            clean = cv2.morphologyEx(color, cv2.MORPH_CLOSE, kernel)
+            _, _, stats, _ = cv2.connectedComponentsWithStats(clean)
+            boxes.append([tuple(item[:4]) for item in stats[1:]
+                          if 20 <= item[2] <= 260 and 7 <= item[3] <= 55 and item[4] >= 95])
+        rows = []
+        for rx, ry, rw, rh in boxes[0]:
+            for gx, gy, gw, gh in boxes[1]:
+                if abs((ry + rh / 2) - (gy + gh / 2)) > 8:
+                    continue
+                if min(abs(rx - gx - gw), abs(gx - rx - rw)) > 35:
+                    continue
+                left, right = min(rx, gx), max(rx + rw, gx + gw)
+                top, bottom = min(ry, gy), max(ry + rh, gy + gh)
+                if right < 395 or not 120 <= right - left <= 475 or bottom - top > 55:
+                    continue
+                rows.append((left, top, right, bottom))
+        kept = []
+        for box in sorted(rows, key=lambda box: (box[1], -box[2] + box[0])):
+            if any(abs(earlier[1] - box[1]) < 12 for earlier in kept):
+                continue
+            kept.append(box)
+        return region, kept[:5]
+
+    def scan_purdue_feed(self, frame):
+        # The feed is right-aligned. Look for the colored team transition
+        # in each banner rather than flood-filling into the scenery.
+        height, width = frame.shape[:2]
+        area = frame[round(90 * height / 1080):round(300 * height / 1080),
+                     round(1400 * width / 1920):round(1906 * width / 1920)]
+        area = cv2.resize(area, (506, 210))
+        self.frame_index += 1
+        self.feed_tracks = [track for track in self.feed_tracks
+                            if self.frame_index - track["last"] <= 60]
+        events = []
+        matched = set()
+        for index in range(5):
+            center = 25 + 39 * index
+            row = area[center - 14:center + 15]
+            b, g, r = cv2.split(row.astype(np.int16))
+            red = ((r - g > 26) & (r - b > 16) & (r > 115)).mean(axis=0)
+            teal = ((g - r > 14) & (b - r > 7) & (g > 105)).mean(axis=0)
+            pairs = [(teal, red), (red, teal)]
+            transitions = []
+            for direction, (left, right) in enumerate(pairs):
+                positions = np.arange(145, 433)
+                left_near = np.convolve(left, np.ones(12) / 12, mode="same")
+                right_near = np.convolve(right, np.ones(12) / 12, mode="same")
+                left_coverage = left_near[positions - 10]
+                right_coverage = right_near[positions + 10]
+                contrast = left_coverage + right_coverage - left_near[positions + 10] - right_near[positions - 10]
+                valid = (left_coverage > .48) & (right_coverage > .48) & (right_near[450] > .27)
+                if valid.any():
+                    best = int(np.argmax(np.where(valid, contrast, -1)))
+                    transitions.append((float(contrast[best]), int(positions[best]), direction))
+            if not transitions:
+                continue
+            quality, split, direction = max(transitions)
+            if quality < .65:
+                continue
+            # The name stays at the same horizontal position when a row
+            # slides upward. Compare right-aligned text masks across slots.
+            name = row[:, split + 5:462].min(axis=2) > 192
+            if name.shape[1] < 12 or name.sum() < 12:
+                continue
+            fingerprint = np.zeros((21, 178), dtype=np.uint8)
+            text_right = min(178, name.shape[1])
+            fingerprint[:, -text_right:] = name[4:25, -text_right:]
+
+            def similarity(track):
+                if abs(track["split"] - split) > 8:
+                    return 0
+                other = track["fingerprint"]
+                kernel = np.ones((3, 3), np.uint8)
+                overlap = min(np.count_nonzero(fingerprint & cv2.dilate(other, kernel)),
+                              np.count_nonzero(other & cv2.dilate(fingerprint, kernel)))
+                return overlap / max(1, min(np.count_nonzero(fingerprint), np.count_nonzero(other)))
+
+            candidates = [(similarity(track), i, track)
+                          for i, track in enumerate(self.feed_tracks)
+                          if i not in matched and track["direction"] == direction]
+            best = max(candidates, default=(0, -1, None), key=lambda result: result[0])
+            if best[0] >= .52:
+                _, track_index, track = best
+                track["hits"] = track["hits"] + 1 if track["last"] == self.frame_index - 1 else 1
+                track["last"] = self.frame_index
+                if quality > track["quality"]:
+                    track.update(fingerprint=fingerprint, quality=quality, split=split)
+                matched.add(track_index)
+            else:
+                track = {"fingerprint": fingerprint, "direction": direction, "quality": quality, "split": split,
+                         "last": self.frame_index, "hits": 1, "emitted": False}
+                self.feed_tracks.append(track)
+                matched.add(len(self.feed_tracks) - 1)
+            if track["emitted"] or track["hits"] < 4:
+                continue
+            white = row[:, max(0, split - 165):split - 4].min(axis=2) > 208
+            weapon = match_icon(white, self.feed_weapons, range(56, 148, 2), minimum=.68, margin=.035)
+            if not weapon["candidates"] or weapon["candidates"][0]["similarity"] < .60:
+                continue
+            track["emitted"] = True
+            events.append({"type": "kill_feed_candidate", "slot": index + 1,
+                           "killer_color": "teal" if direction == 0 else "red",
+                           "victim_crop_1080p": [1400 + split + 8, 90 + center - 9, 1849, 90 + center + 10],
+                           "weapon": weapon})
+        return events
+
+    def scan(self, frame, timestamp=None):
+        height, width = frame.shape[:2]
+        timer = frame[:round(height * .10), round(width * .455):round(width * .545)]
+        scale = 1920 / width
+        timer = cv2.resize(timer, None, fx=scale, fy=scale)
+        spike = match_icon(self.red(timer), {"spike": self.spike}, range(30, 104, 2), minimum=.60)
+        events = []
+        if spike["value"]:
+            self.spike_seen += 1
+            self.spike_missing = 0
+            self.last_spike_seen = timestamp
+            if self.spike_seen >= 2 and not self.planted:
+                events.append({"type": "spike_planted", "similarity": spike["candidates"][0]["similarity"]})
+                self.planted = True
+        else:
+            self.spike_seen = 0
+            self.spike_missing += 1
+            timed_out = (timestamp is not None and self.last_spike_seen is not None
+                         and timestamp - self.last_spike_seen >= 2.0)
+            if (timed_out or timestamp is None and self.spike_missing >= 120) and self.planted:
+                self.planted = False
+                events.append({"type": "planted_indicator_cleared"})
+
+        if self.layout == "purdue":
+            return events + self.scan_purdue_feed(frame)
+        region, rows = self.feed_rows(frame)
+        current = []
+        unmatched = list(self.previous_feed)
+        for left, top, right, bottom in rows:
+            row = region[top:bottom, left:right]
+            fingerprint = cv2.resize(row.min(axis=2), (80, 12)).astype(np.float32)
+            current.append(fingerprint)
+            match = next((i for i, old in enumerate(unmatched)
+                          if np.mean(cv2.absdiff(old, fingerprint)) < 18), None)
+            if match is not None:
+                unmatched.pop(match)
+                continue
+            center = (right - left) // 2
+            white = row[:, max(0, center - 52):center + 52].min(axis=2) > 200
+            weapon = match_icon(white, self.weapons, range(13, 66, 2), minimum=.62, margin=.04)
+            if weapon["candidates"] and weapon["candidates"][0]["similarity"] >= .55:
+                events.append({"type": "kill_feed_candidate", "weapon": weapon})
+        self.previous_feed = current
+        return events
+
+
+
+class HudHealthBars:
+    """Measure visible bar fill in the standard observer HUD at fixed slots."""
+
+    CENTERS = ((467, 534, 601, 667, 733), (1189, 1256, 1323, 1390, 1457))
+
+    def __init__(self):
+        self.next_read = 0.0
+        self.previous = [None] * 10
+        self.pending = None
+
+    @staticmethod
+    def fill(band, x):
+        # Compare the thin HUD stroke with the scene immediately below it.
+        # Do not infer death from a missing or unreadable stroke.
+        strip = band[3:8, x - 23:x + 23].astype(np.int16)
+        background = band[10:15, x - 23:x + 23].astype(np.int16)
+        b, g, r = cv2.split(strip)
+        foreground = ((strip.min(axis=2) > 175)
+                      & (strip.max(axis=2) - strip.min(axis=2) < 55))
+        critical = (r > 115) & (r - g > 44) & (r - b > 40)
+        white_edges = strip.mean(axis=(0, 2)) - background.mean(axis=(0, 2)) > 20
+        red_edges = ((r - g).mean(axis=0)
+                     - (background[:, :, 2] - background[:, :, 1]).mean(axis=0) > 20)
+        mask = ((foreground.sum(axis=0) >= 3) & white_edges
+                | (critical.sum(axis=0) >= 3) & red_edges)
+        edges = np.flatnonzero(np.diff(np.r_[False, mask, False]))
+        # A genuine fill begins near the left edge of the slot.
+        runs = [right - left for left, right in zip(edges[::2], edges[1::2])
+                if left <= 11 and right - left >= 3]
+        if not runs:
+            return None
+        return min(1.0, round(max(runs) / 40 * 10) / 10)
+
+    def scan(self, frame, timestamp):
+        if timestamp + 1e-8 < self.next_read:
+            return None
+        self.next_read = timestamp + .1
+        height, width = frame.shape[:2]
+        if width / height < 1.74 or width / height > 1.81:
+            return None
+        sx, sy = width / 1920, height / 1080
+        # Only resample the thin band needed by the detector.
+        band = frame[round(76 * sy):round(94 * sy)]
+        normalized = cv2.resize(band, (1920, 18))
+        estimate = [self.fill(normalized, x) for side in self.CENTERS for x in side]
+        if self.pending is None:
+            self.pending = estimate
+            return None
+        stable = [value if value == pending else previous
+                  for value, pending, previous in zip(estimate, self.pending, self.previous)]
+        self.pending = estimate
+        if stable == self.previous:
+            return None
+        self.previous = stable
+        return {"type": "approximate_health", "source": "observer_hud_bar",
+                "left": stable[:5], "right": stable[5:]}
+
+
+class RoundWinDetector:
+    """Confirm a one-point increase against an established top-HUD score."""
+
+    def __init__(self, ocr, interval=.05):
+        self.ocr = ocr
+        self.interval = interval
+        self.next_read = 0.0
+        self.score = None
+        self.pending = None
+        self.hits = 0
+
+    def scan(self, frame, timestamp):
+        if timestamp + 1e-8 < self.next_read:
+            return None
+        self.next_read = timestamp + self.interval
+        height, width = frame.shape[:2]
+        sx, sy = width / 1920, height / 1080
+
+        def read(side, x):
+            crop = frame[round(30 * sy):round(69 * sy), round((x - 16) * sx):round((x + 17) * sx)]
+            return self.ocr.read(side, crop, "hud_score")
+
+        readings = (read("left", 827), read("right", 1101))
+        if any(r["review"] or not isinstance(r["value"], int) for r in readings):
+            self.pending, self.hits = None, 0
+            return None
+        candidate = tuple(r["value"] for r in readings)
+        if self.pending == candidate:
+            self.hits += 1
+        else:
+            self.pending, self.hits = candidate, 1
+        if self.hits < 3:
+            return None
+        previous = self.score
+        if previous is None or previous == candidate:
+            self.score = candidate
+            return None
+        delta = tuple(current - old for current, old in zip(candidate, previous))
+        if delta not in ((1, 0), (0, 1)):
+            # A skipped round, side swap, or map reset can change both
+            # slots. Reacquire the baseline without inventing a winner.
+            self.score = candidate
+            return None
+        self.score = candidate
+        return {"type": "round_won", "source": "hud_score",
+                "winner_display_side": "left" if delta[0] else "right",
+                "previous_score": list(previous), "score": list(candidate),
+                "completed_round": sum(candidate)}
+
+
+class PurdueBoardDetector:
+    def __init__(self):
+        path = Path(__file__).with_name("templates") / "purdue-board-header.png"
+        image = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+        if image is None:
+            raise ValueError(f"Missing scoreboard header template: {path}")
+        self.template = cv2.Laplacian(image, cv2.CV_32F)
+
+    def locate(self, frame):
+        height, width = frame.shape[:2]
+        region = frame[round(280 * height / 1080):round(360 * height / 1080),
+                       round(610 * width / 1920):round(1390 * width / 1920)]
+        gray = cv2.cvtColor(cv2.resize(region, (780, 80)), cv2.COLOR_BGR2GRAY)
+        search = cv2.Laplacian(gray, cv2.CV_32F)
+        _, similarity, _, (x, y) = cv2.minMaxLoc(
+            cv2.matchTemplate(search, self.template, cv2.TM_CCOEFF_NORMED)
+        )
+        if similarity < .38:
+            return None
+        return (x - 32) * REFERENCE[0] / 1920, (y - 36) * REFERENCE[1] / 1080
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", help="Video, image, or capture-device index")
+    parser.add_argument("--assets", required=True, type=Path)
+    parser.add_argument("--spike-template", required=True, type=Path)
+    parser.add_argument("--layout", choices=("broadcast", "purdue"), default="purdue")
+    parser.add_argument("--events-only", action="store_true", help="Replay the fast event checks without OCR")
+    parser.add_argument("--scoreboard-hz", type=float, default=4)
+    parser.add_argument("--tesseract-library", help="Path to the Tesseract shared library or DLL")
+    parser.add_argument("--tessdata", type=Path)
+    parser.add_argument("--language", default="eng")
+    parser.add_argument("--health-bars", action="store_true", help="Read approximate fill from the top-HUD bars")
+    parser.add_argument("--kill-names", action="store_true", help="Read victim names from confirmed supported kill-feed rows")
+    parser.add_argument("--round-wins", action="store_true", help="Read score increments from the standard 1080p observer HUD")
+    args = parser.parse_args()
+    if args.scoreboard_hz <= 0:
+        parser.error("--scoreboard-hz must be positive")
+
+    templates = (template_masks(args.assets / "weapons", "Killfeed"),
+                 template_masks(args.assets / "shields", ""),
+                 template_masks(args.assets / "roundWinReason", ""))
+    fast = FastEvents(args.spike_template, templates[0], args.layout)
+    detector = PurdueBoardDetector() if args.layout == "purdue" and not args.events_only else None
+    reader = None if args.events_only else PersistentOCR(args.tesseract_library, args.tessdata, args.language)
+    event_ocr = PersistentOCR(args.tesseract_library, args.tessdata, args.language) if args.round_wins or args.kill_names else None
+    rounds = RoundWinDetector(event_ocr) if event_ocr is not None and args.round_wins else None
+    health = HudHealthBars() if args.health_bars else None
+    capture = cv2.VideoCapture(int(args.source) if args.source.isdecimal() else args.source)
+    is_device = args.source.isdecimal()
+    if not capture.isOpened():
+        if reader is not None:
+            reader.close()
+        if event_ocr is not None:
+            event_ocr.close()
+        parser.error(f"Cannot open source: {args.source}")
+    fps = capture.get(cv2.CAP_PROP_FPS) or 30
+    started = time.monotonic()
+    next_board = 0.0
+    frame_number = 0
+    def run_scoreboard(frame, timestamp, offset):
+        before = reader.calls, reader.cache_hits
+        state = extract(frame, args.assets, args.layout, reader, templates, offset)
+        return {"type": "scoreboard", "time": timestamp, "data": state,
+                "ocr_calls": reader.calls - before[0],
+                "ocr_cache_hits": reader.cache_hits - before[1]}
+
+    pending = None
+    board_visible = None
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            while True:
+                ok, frame = capture.read()
+                if not ok:
+                    break
+                timestamp = time.monotonic() - started if is_device else frame_number / fps
+                frame_number += 1
+                for event in fast.scan(frame, timestamp):
+                    box = event.get("victim_crop_1080p")
+                    if args.kill_names and event_ocr is not None and box:
+                        height, width = frame.shape[:2]
+                        left, top, right, bottom = (
+                            round(value * (width / 1920 if i % 2 == 0 else height / 1080))
+                            for i, value in enumerate(box)
+                        )
+                        result = event_ocr.read("kill_victim", frame[top:bottom, left:right], "name")
+                        if result["value"] is not None:
+                            event.update(victim=result["value"], victim_review=result["review"])
+                    print(json.dumps({"time": timestamp, **event}), flush=True)
+                if rounds is not None:
+                    result = rounds.scan(frame, timestamp)
+                    if result is not None:
+                        print(json.dumps({"time": timestamp, **result}), flush=True)
+                        if fast.planted:
+                            fast.planted = False
+                            fast.spike_seen = 0
+                            print(json.dumps({"time": timestamp, "type": "planted_indicator_cleared",
+                                              "source": "round_won"}), flush=True)
+                if health is not None:
+                    result = health.scan(frame, timestamp)
+                    if result is not None:
+                        print(json.dumps({"time": timestamp, **result}), flush=True)
+                if args.events_only:
+                    continue
+                offset = detector.locate(frame) if detector else (0, 0)
+                visible = offset is not None
+                if detector and visible != board_visible:
+                    board_visible = visible
+                    print(json.dumps({"time": timestamp, "type": "scoreboard_visibility",
+                                      "visible": visible}), flush=True)
+                if pending is not None and pending.done():
+                    result = pending.result()
+                    if visible:
+                        print(json.dumps(result), flush=True)
+                    pending = None
+                if visible and pending is None and timestamp >= next_board:
+                    next_board = timestamp + 1 / args.scoreboard_hz
+                    pending = pool.submit(run_scoreboard, frame, timestamp, offset)
+            if pending is not None:
+                result = pending.result()
+                if board_visible is not False:
+                    print(json.dumps(result), flush=True)
+    finally:
+        capture.release()
+        if event_ocr is not None:
+            event_ocr.close()
+        if reader is not None:
+            reader.close()
+
+
+if __name__ == "__main__":
+    main()

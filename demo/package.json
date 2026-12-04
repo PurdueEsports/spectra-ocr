@@ -1,0 +1,12 @@
+{
+  "name": "spectra-ocr-demo",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "start": "node server.cjs"
+  },
+  "dependencies": {
+    "express": "4.22.3",
+    "socket.io": "4.8.4"
+  }
+}
