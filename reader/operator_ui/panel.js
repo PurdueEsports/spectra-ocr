@@ -1,0 +1,192 @@
+const element = id => document.getElementById(id);
+const configForm = element("config");
+const messages = element("message");
+let busy = false;
+let running = false;
+let savedPort = 8765;
+let review = null;
+
+function report(message, error = false) {
+  messages.textContent = message;
+  messages.dataset.error = error;
+}
+
+async function request(path, body, contentType = "application/json") {
+  const response = await fetch(path, body === undefined ? {} : {
+    method: "POST",
+    headers: { "Content-Type": contentType },
+    body: contentType === "application/json" ? JSON.stringify(body) : body,
+  });
+  const message = await response.json();
+  if (!response.ok) throw new Error(message.error || `Request failed (${response.status})`);
+  return message;
+}
+
+function updateButtons() {
+  for (const id of ["start", "stop", "capture", "upload", "check", "save-settings", "save-roster"]) {
+    element(id).disabled = busy;
+  }
+  element("start").disabled ||= running;
+  element("stop").disabled ||= !running;
+  element("capture").disabled ||= running;
+}
+
+function perform(action, description) {
+  return async event => {
+    event?.preventDefault();
+    if (busy) return;
+    busy = true;
+    updateButtons();
+    report(description);
+    try {
+      await action();
+    } catch (error) {
+      report(error.message, true);
+    } finally {
+      busy = false;
+      updateButtons();
+    }
+  };
+}
+
+function renderConfig(config) {
+  for (const [key, value] of Object.entries(config)) {
+    configForm.elements.namedItem(key).value = value;
+  }
+  savedPort = config.relay_port;
+}
+
+function renderStatus(status) {
+  running = status.running;
+  const failure = !status.stopped_by_operator && Boolean(status.reader_exit || status.relay_exit);
+  const badge = element("session-badge");
+  badge.dataset.running = running;
+  badge.textContent = running ? "Reader running" : failure ? "Reader exited with error" : "Reader stopped";
+  element("score").textContent = status.score?.join(" – ") ?? "—";
+  element("board").textContent = status.board_visible === null ? "—" : status.board_visible ? "Open" : "Closed";
+  element("age").textContent = status.last_event_age === null ? "—" : `${status.last_event_age.toFixed(1)} s ago`;
+  for (const [id, type] of [["wins", "round_won"], ["kills", "kill_feed_candidate"], ["plants", "spike_planted"]]) {
+    element(id).textContent = status.counts[type] ?? 0;
+  }
+  element("active-roster").textContent = status.roster ?? "—";
+  element("relay").textContent = `127.0.0.1:${savedPort}/events`;
+  element("events").textContent = status.events.map(event => {
+    const detail = event.score?.join("–") ?? event.victim ??
+      (event.visible === undefined ? "" : event.visible ? "open" : "closed");
+    return `${event.time?.toFixed(2) ?? "—"} s  ${event.type.replaceAll("_", " ")} ${detail}`.trimEnd();
+  }).join("\n") || "Waiting for events.";
+  element("logs").textContent = status.logs.join("\n") || "No logs yet.";
+  updateButtons();
+}
+
+function select(label, options, value) {
+  const field = document.createElement("select");
+  field.setAttribute("aria-label", label);
+  const placeholder = new Option(label, "");
+  placeholder.disabled = true;
+  field.add(placeholder);
+  for (const [text, key] of options) field.add(new Option(text, key));
+  field.value = value ?? "";
+  field.required = true;
+  return field;
+}
+
+function clearReview() {
+  review = null;
+  element("preview").hidden = element("review").hidden = true;
+}
+
+function showReview(result) {
+  review = result;
+  element("preview").src = result.preview;
+  element("preview").hidden = false;
+  element("review").hidden = false;
+  const slots = result.cards.map((card, index) => {
+    const row = document.createElement("div");
+    row.className = "slot";
+    const position = document.createElement("span");
+    position.textContent = `${card.side} ${card.select_slot}`;
+    const players = result.roster.teams[index < 5 ? 0 : 1].players.map(p => [p.name, p.id]);
+    const player = select("Player", players, card.name_match === "exact" ? card.player_id : null);
+    player.className = "player";
+    const agent = select("Agent", result.agents.map(name => [name, name]), card.agent.value);
+    agent.className = "agent";
+    const evidence = document.createElement("small");
+    const names = Object.entries(card.name_candidates).sort((a, b) => b[1] - a[1]).slice(0, 2).map(([name]) => name);
+    const guess = card.name_match === "fuzzy" ? `Suggested player ${card.player_name}. ` : "";
+    const portrait = card.agent.candidates[0];
+    evidence.textContent = `${guess}OCR: ${names.join(" / ") || "unreadable"}. Portrait: ${portrait.agent} (${portrait.similarity.toFixed(2)}).`;
+    row.append(position, player, agent, evidence);
+    return row;
+  });
+  element("slots").replaceChildren(...slots);
+  report("Review the ten cards. Fuzzy names need a manual selection.");
+}
+
+element("check").addEventListener("click", perform(async () => {
+  const checks = await request("/api/check", {});
+  element("checks").replaceChildren(...checks.map(check => {
+    const row = document.createElement("li");
+    row.textContent = `${check.label} — ${check.detail}`;
+    row.classList.toggle("error", !check.ok);
+    return row;
+  }));
+  element("setup-results").hidden = false;
+  report(checks.every(check => check.ok) ? "Setup check passed." : "Review the highlighted setup checks.");
+}, "Checking setup…"));
+
+element("start").addEventListener("click", perform(async () => {
+  renderStatus(await request("/api/start", {}));
+  report("Reader start requested. Watch the status and logs.");
+}, "Starting reader…"));
+
+element("stop").addEventListener("click", perform(async () => {
+  renderStatus(await request("/api/stop", {}));
+  report("Reader stopped.");
+}, "Stopping reader…"));
+
+element("capture").addEventListener("click", perform(async () => {
+  clearReview();
+  showReview(await request("/api/capture", {}));
+}, "Switch to the agent-select screen. Capture starts in 3 seconds."));
+
+element("upload").addEventListener("change", perform(async () => {
+  const file = element("upload").files[0];
+  if (!file) return;
+  clearReview();
+  try {
+    showReview(await request("/api/upload", file, file.type || "application/octet-stream"));
+  } finally {
+    element("upload").value = "";
+  }
+}, "Matching screenshot…"));
+
+element("review").addEventListener("submit", perform(async () => {
+  if (!review) return;
+  const assignments = Array.from(element("slots").children).map(row => ({
+    player_id: Number(row.querySelector(".player").value),
+    agent: row.querySelector(".agent").value,
+  }));
+  const saved = await request("/api/roster", assignments);
+  configForm.elements.namedItem("roster").value = saved.path;
+  report(`Roster saved for next start: ${saved.path}`);
+}, "Saving roster…"));
+
+configForm.addEventListener("submit", perform(async () => {
+  const config = Object.fromEntries(new FormData(configForm));
+  for (const key of ["adapter", "display", "fps", "relay_port"]) config[key] = Number(config[key]);
+  renderConfig(await request("/api/config", config));
+  clearReview();
+  report("Settings saved for the next reader start.");
+}, "Saving settings…"));
+
+async function refresh() {
+  try {
+    renderStatus(await request("/api/status"));
+  } catch (error) {
+    report(error.message, true);
+  }
+}
+request("/api/config").then(renderConfig).catch(error => report(error.message, true));
+refresh();
+setInterval(refresh, 1500);

@@ -10,7 +10,7 @@ fork's [Elastic License 2.0](integrations/val26/LICENSE.md).
 
 | Path | Purpose |
 | --- | --- |
-| `reader/` | Live video and capture-device reader, still-frame extractor, local event relay, and one calibrated scoreboard-header template |
+| `reader/` | Live reader, still-frame and agent-select extractors, local relay, operator panel, and capture profiles |
 | `integrations/val26/` | Patch for the VAL26 frontend fork |
 | `demo/` | Mock Spectra server and synthetic gameplay sequence |
 | `examples/` | Sample manual roster |
@@ -26,7 +26,8 @@ or `captures/`.
 ## Reader setup
 
 For running the reader on the same Windows PC as VALORANT and rendering in vMix
-on a second PC, follow the [Windows and vMix setup](docs/windows-vmix.md).
+on a second PC, follow the [Windows and vMix setup](docs/windows-vmix.md),
+including the [local operator panel](docs/windows-vmix.md#local-operator-panel).
 
 Python 3, OpenCV, NumPy, and Tesseract are required for OCR. Install Tesseract with
 its English language data and shared library separately. On Windows, the live
@@ -81,6 +82,10 @@ Copy `examples/roster.json` to `roster.local.json` and fill in both teams in HUD
 left-to-right order. Each team lists its five players in portrait order and
 exactly one team starts on attack. Use unique numeric IDs and Spectra's internal
 agent asset keys.
+
+The [agent-select matcher](docs/architecture.md#agent-select-roster-preparation)
+can fill agent picks from a calibrated spectator screenshot while preserving the
+manually confirmed gameplay HUD order.
 
 To replay the saved events to the frontend:
 

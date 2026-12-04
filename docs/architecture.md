@@ -22,9 +22,46 @@ flowchart LR
 | --- | --- |
 | [`reader/live_broadcast_reader.py`](../reader/live_broadcast_reader.py) | Capture loop, scoreboard scheduling, persistent OCR, and time-sensitive event detectors |
 | [`reader/extract_broadcast_frame.py`](../reader/extract_broadcast_frame.py) | Crop coordinates, field formats, weapon and armor masks, and round-history icons |
+| [`reader/agent_select.py`](../reader/agent_select.py) | Offline agent-select portrait and player-label matching for roster preparation |
 | [`reader/reader_relay.py`](../reader/reader_relay.py) | Roster validation, live fan-out, and timed replay via Server-Sent Events |
+| [`reader/operator_panel.py`](../reader/operator_panel.py) | Local browser controls for the reader and relay, diagnostics, and manual roster review |
 | [`integrations/val26/observer-reader.patch`](../integrations/val26/observer-reader.patch) | Frontend subscription, state merge, and display changes |
 | [`demo/server.cjs`](../demo/server.cjs) | Mock Spectra Socket.IO server, timed reader events, and demo HTTP routes |
+
+## Agent-select roster preparation
+
+Capture a still once the picks are locked. The matcher uses only the ten side
+cards. It compares the portrait crops to the existing Spectra agent icons at
+several sizes and in both orientations. It OCRs each name strip and resolves
+candidates against the roster for that side. Use `"agent": "Unknown"` in the
+manual input roster for picks that haven't been entered yet.
+
+```bash
+python reader/agent_select.py captures/agent-select.png \
+  --assets work/Spectra-Frontend-VAL26/public/assets \
+  --roster roster.local.json
+```
+
+The JSON report includes side, top-to-bottom select slot, name candidates, and
+ranked agent suggestions. The
+[default crop profile](../reader/templates/agent-select-side-columns.json) is
+calibrated to the supplied 1024×576 broadcast reference. Use `--layout` for a
+different HUD. Set `reference_size` to the calibration image's width and height,
+then enter five `portrait` and `name` boxes for each column as
+`[left, top, right, bottom]` pixel coordinates. The matcher scales those boxes
+to the input dimensions. The top banner and center graphic are outside the
+default crops.
+
+To save a separate roster after reviewing the report, add
+`--write-roster captures/roster-map1.json`. Ambiguous matches and duplicate IDs
+block writing. For an unreadable name whose identity you've confirmed, pass
+`--confirm-slot left:5:42`, where 5 is the top-to-bottom *select* slot and 42
+is the player's roster ID. Repeat the flag for other cards as needed.
+`--allow-fuzzy` permits the reported fuzzy name suggestions at write time.
+The exported roster preserves player order, IDs, aliases, and starting sides.
+Verify in-game HUD order separately before using the roster, since the select
+slot order is specific to that screen. The matcher does not detect pick-lock
+status or modify the relay mid-map.
 
 ## Capture and recognition
 

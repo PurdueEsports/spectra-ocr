@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Spectra OCR Operator</title>
+  <link rel="stylesheet" href="/panel.css">
+  <script src="/panel.js" defer></script>
+</head>
+<body>
+<main>
+  <header class="masthead">
+    <div><h1>Spectra OCR</h1><p>Observer controls</p></div>
+    <output id="session-badge" class="badge">Connecting</output>
+  </header>
+  <div class="toolbar">
+    <button type="button" class="primary" id="start">Start reader</button>
+    <button type="button" id="stop" disabled>Stop</button>
+    <button type="button" id="check">Check setup</button>
+    <span id="message" role="status"></span>
+  </div>
+
+  <section class="telemetry" aria-label="Current reader status">
+    <div><span>Score</span><strong id="score">—</strong></div>
+    <div><span>Tab visibility</span><strong id="board">—</strong></div>
+    <div><span>Last event</span><strong id="age">—</strong></div>
+    <div><span>Round wins</span><strong id="wins">—</strong></div>
+    <div><span>Kill candidates</span><strong id="kills">—</strong></div>
+    <div><span>Spike plants</span><strong id="plants">—</strong></div>
+  </section>
+
+  <section class="card" id="setup-results" hidden>
+    <h2>Setup check</h2>
+    <ul id="checks"></ul>
+  </section>
+
+  <div class="columns">
+    <section class="card">
+      <h2>Agent select</h2>
+      <p>Capture after agent lock. Review each match before saving the roster for the next reader start.</p>
+      <div class="actions">
+        <button type="button" id="capture">Capture display in 3 s</button>
+        <label for="upload" class="button">Load screenshot</label>
+        <input id="upload" type="file" accept="image/png,image/jpeg" class="visually-hidden">
+      </div>
+      <img id="preview" alt="Agent-select screenshot for roster review" hidden>
+      <form id="review" hidden>
+        <div id="slots"></div>
+        <button type="submit" class="primary" id="save-roster">Save reviewed roster</button>
+      </form>
+    </section>
+    <div>
+      <section class="card">
+        <h2>Diagnostics</h2>
+        <dl><div><dt>Active roster</dt><dd id="active-roster">—</dd></div>
+          <div><dt>Relay</dt><dd id="relay">—</dd></div></dl>
+        <h3>Recent events</h3>
+        <pre id="events">Waiting for events.</pre>
+        <details><summary>Reader and relay logs</summary><pre id="logs">No logs yet.</pre></details>
+      </section>
+      <details class="card settings">
+        <summary>Reader settings</summary>
+        <form id="config">
+          <label>Roster JSON<input name="roster" required></label>
+          <label>Asset directory<input name="assets" required></label>
+          <label>Spike image template<input name="spike_template" required></label>
+          <label>Agent-select layout JSON<input name="layout" required></label>
+          <label>Tesseract executable<input name="tesseract" required></label>
+          <label>Tesseract shared library<input name="tesseract_library"></label>
+          <label>Tesseract language-data directory<input name="tessdata"></label>
+          <div class="field-grid">
+            <label>Adapter index<input type="number" name="adapter" min="0" required></label>
+            <label>Display index<input type="number" name="display" min="0" required></label>
+            <label>Capture FPS<input type="number" name="fps" min="1" max="240" required></label>
+            <label>Relay port<input type="number" name="relay_port" min="1" max="65535" required></label>
+          </div>
+          <label>Replay video <span class="secondary">(optional)</span><input name="video" placeholder="Blank uses the Windows desktop"></label>
+          <button type="submit" id="save-settings">Save settings</button>
+        </form>
+      </details>
+    </div>
+  </div>
+</main>
+</body>
+</html>

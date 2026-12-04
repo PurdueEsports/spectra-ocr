@@ -1,0 +1,417 @@
+"""Loopback-only Spectra OCR operator console."""
+import argparse
+from collections import Counter, deque
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from threading import Lock, Thread
+import time
+from urllib.parse import urlsplit
+
+import cv2
+import numpy as np
+
+from agent_select import DEFAULT_LAYOUT, PortraitMatcher, inspect_frame, load_layout, update_roster
+from reader_relay import load_roster
+from windows_capture import DesktopCapture, dxcam_module
+
+
+REPO = Path(__file__).resolve().parent.parent
+UI = Path(__file__).with_name("operator_ui")
+DEFAULTS = {
+    "roster": "roster.local.json",
+    "assets": "work/Spectra-Frontend-VAL26/public/assets",
+    "spike_template": "work/Live-Valorant-Overlay/app/templates/spike_templates/cropped_spike.png",
+    "layout": str(DEFAULT_LAYOUT.relative_to(REPO)),
+    "tesseract": "tesseract",
+    "tesseract_library": r"C:\Program Files\Tesseract-OCR\libtesseract-5.dll" if os.name == "nt" else "",
+    "tessdata": r"C:\Program Files\Tesseract-OCR\tessdata" if os.name == "nt" else "",
+    "adapter": 0,
+    "display": 0,
+    "fps": 60,
+    "relay_port": 8765,
+    "video": "",
+}
+
+
+def project_path(path):
+    return REPO / Path(path).expanduser()
+
+
+class ReaderSession:
+    def __init__(self):
+        self.reader = self.relay = None
+        self.lock = Lock()
+        self.counts = Counter()
+        self.logs = deque(maxlen=60)
+        self.events = deque(maxlen=12)
+        self.last_event = None
+        self.board_visible = self.last_score = None
+        self.roster = None
+        self.stopped_by_operator = False
+
+    def running(self):
+        return any(process is not None and process.poll() is None for process in (self.reader, self.relay))
+
+    def start(self, config):
+        if self.running():
+            raise ValueError("A reader session is already running")
+        paths = {key: project_path(config[key]) for key in ("assets", "spike_template", "roster")}
+        load_roster(paths["roster"])
+        command = [sys.executable, str(REPO / "reader/live_broadcast_reader.py")]
+        if config["video"]:
+            source = project_path(config["video"])
+            if not source.is_file():
+                raise ValueError("The replay video does not exist")
+            command.append(str(source))
+        else:
+            if os.name != "nt":
+                raise ValueError("Desktop capture requires Windows. Use a recording to test on this machine.")
+            command += ["--desktop", str(config["display"]), "--adapter", str(config["adapter"]),
+                        "--capture-fps", str(config["fps"])]
+        command += ["--assets", str(paths["assets"]), "--spike-template", str(paths["spike_template"]),
+                    "--round-wins", "--health-bars", "--kill-names"]
+        for key in ("tesseract_library", "tessdata"):
+            if config[key]:
+                command += ["--" + key.replace("_", "-"), str(project_path(config[key]))]
+        relay_command = [sys.executable, str(REPO / "reader/reader_relay.py"), "--stop-on-eof",
+                         "--port", str(config["relay_port"]), "--roster", str(paths["roster"])]
+        env = dict(os.environ, PYTHONUTF8="1")
+        with self.lock:
+            self.counts.clear()
+            self.logs.clear()
+            self.events.clear()
+            self.last_event = self.board_visible = self.last_score = None
+            self.roster = str(paths["roster"])
+            self.stopped_by_operator = False
+        self.relay = subprocess.Popen(relay_command, env=env, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            self.reader = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except OSError:
+            self.stop(operator_requested=False)
+            raise
+        for name, process in (("reader", self.reader), ("relay", self.relay)):
+            Thread(target=self.collect_logs, args=(name, process), daemon=True).start()
+        Thread(target=self.forward, args=(self.reader, self.relay), daemon=True).start()
+
+    def collect_logs(self, label, process):
+        with process.stderr as incoming:
+            for line in incoming:
+                with self.lock:
+                    self.logs.append(f"{label} | {line.decode(errors='replace').strip()}")
+
+    def forward(self, reader, relay):
+        with reader.stdout as incoming, relay.stdin as outgoing:
+            try:
+                for line in incoming:
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        with self.lock:
+                            self.logs.append("reader | skipped invalid JSON output")
+                        continue
+                    outgoing.write(line)
+                    outgoing.flush()
+                    kind = event["type"]
+                    with self.lock:
+                        self.counts[kind] += 1
+                        self.last_event = time.monotonic()
+                        if kind == "scoreboard_visibility":
+                            self.board_visible = event["visible"]
+                        if kind == "round_won":
+                            self.last_score = event["score"]
+                        if kind == "scoreboard" and self.last_score is None:
+                            hud = event["data"]["hud"]
+                            score = [hud.get(f"hud_{side}_score", {}).get("value") for side in ("left", "right")]
+                            if all(isinstance(value, int) for value in score):
+                                self.last_score = score
+                        if kind not in ("scoreboard", "approximate_health"):
+                            self.events.append({key: event[key] for key in
+                                                ("type", "time", "visible", "score", "victim") if key in event})
+            except (BrokenPipeError, OSError):
+                if reader.poll() is None:
+                    reader.terminate()
+
+    def stop(self, operator_requested=True):
+        self.stopped_by_operator = operator_requested
+        for process in (self.reader, self.relay):
+            if process is not None and process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+
+    def status(self):
+        with self.lock:
+            reader_code = self.reader.poll() if self.reader else None
+            relay_code = self.relay.poll() if self.relay else None
+            return {
+                "running": self.running(),
+                "reader_exit": reader_code,
+                "stopped_by_operator": self.stopped_by_operator,
+                "relay_exit": relay_code,
+                "roster": self.roster,
+                "counts": dict(self.counts),
+                "last_event_age": round(time.monotonic() - self.last_event, 1) if self.last_event else None,
+                "board_visible": self.board_visible,
+                "score": self.last_score,
+                "events": list(self.events),
+                "logs": list(self.logs),
+            }
+
+
+class Operator:
+    def __init__(self, workspace):
+        self.workspace = workspace
+        workspace.mkdir(parents=True, exist_ok=True)
+        self.settings = workspace / "settings.json"
+        self.preview = workspace / "agent-select.png"
+        self.session = ReaderSession()
+        self.operation = Lock()
+        self.review = None
+        self.config = {
+            **DEFAULTS,
+            **(json.loads(self.settings.read_text(encoding="utf-8")) if self.settings.exists() else {}),
+        }
+
+    def save_settings(self, data):
+        if not isinstance(data, dict) or data.keys() != DEFAULTS.keys():
+            raise ValueError("Submit the complete reader settings")
+        for key, default in DEFAULTS.items():
+            value = data.get(key, default)
+            if type(value) is not type(default):
+                raise ValueError(f"Invalid setting: {key}")
+        if not 1 <= data["relay_port"] <= 65535 or not 1 <= data["fps"] <= 240:
+            raise ValueError("Set a valid TCP port and a capture rate between 1 and 240 FPS")
+        if min(data["adapter"], data["display"]) < 0:
+            raise ValueError("Adapter and display indexes must be nonnegative")
+        previous_roster = self.config["roster"]
+        self.config = {key: data.get(key, default) for key, default in DEFAULTS.items()}
+        if previous_roster != self.config["roster"]:
+            self.review = None
+        self.settings.write_text(json.dumps(self.config, indent=2) + "\n", encoding="utf-8")
+        return self.config
+
+    def check(self):
+        results = []
+
+        def check(label, action):
+            try:
+                results.append({"label": label, "ok": True, "detail": action()})
+            except (OSError, ValueError, RuntimeError, TypeError, KeyError, subprocess.TimeoutExpired) as error:
+                results.append({"label": label, "ok": False, "detail": str(error)})
+
+        def require_path(key, directory=False):
+            path = project_path(self.config[key])
+            if not (path.is_dir() if directory else path.is_file()):
+                raise ValueError(f"Missing {path}")
+            return str(path)
+
+        def tesseract_version():
+            executable = self.config["tesseract"]
+            executable = shutil.which(executable) or str(project_path(executable))
+            result = subprocess.run([executable, "--version"], capture_output=True, text=True, timeout=5)
+            if result.returncode:
+                raise RuntimeError("Tesseract executable returned an error")
+            return result.stdout.splitlines()[0]
+
+        def roster_players():
+            roster = load_roster(project_path(self.config["roster"]))["roster"]
+            return f"{sum(len(team['players']) for team in roster['teams'])} players, 5 per side"
+
+        check("Roster", roster_players)
+        check("Agent assets", lambda: require_path("assets", True))
+        check("Spike template", lambda: require_path("spike_template"))
+        check("Agent-select layout", lambda: require_path("layout"))
+        check("Tesseract executable", tesseract_version)
+        if self.config["tesseract_library"]:
+            check("Tesseract shared library", lambda: require_path("tesseract_library"))
+        if self.config["tessdata"]:
+            check("Tesseract language data", lambda: require_path("tessdata", True))
+        if self.config["video"]:
+            check("Replay video", lambda: require_path("video"))
+        else:
+            check("Windows desktop capture", lambda: dxcam_module().output_info())
+        return results
+
+    def capture(self):
+        if self.session.running():
+            raise ValueError("Stop the live reader before opening a second desktop capture session")
+        self.review = None
+        time.sleep(3)
+        capture = DesktopCapture(self.config["adapter"], self.config["display"], self.config["fps"])
+        try:
+            _, frame = capture.read()
+        finally:
+            capture.release()
+        if frame.max() == 0:
+            raise ValueError("Capture returned a black frame. Check the selected display.")
+        return self.analyze(frame)
+
+    def analyze(self, frame):
+        self.review = None
+        height, width = frame.shape[:2]
+        if not (320 <= width <= 7680 and 180 <= height <= 4320):
+            raise ValueError("Choose a full agent-select screenshot between 320×180 and 7680×4320")
+        config = self.config
+        path = project_path(config["roster"])
+        roster = load_roster(path)["roster"]
+        layout = load_layout(project_path(config["layout"]))
+        matcher = PortraitMatcher(project_path(config["assets"]))
+        executable = shutil.which(config["tesseract"]) or str(project_path(config["tesseract"]))
+        cards = inspect_frame(frame, layout, matcher, executable, "eng", roster)
+        if not cv2.imwrite(str(self.preview), frame):
+            raise OSError("Could not save the local screenshot preview")
+        self.review = {"cards": cards, "roster": roster, "agents": sorted(matcher.templates),
+                       "width": width, "height": height, "preview": f"/capture.png?t={time.time_ns()}"}
+        return self.review
+
+    def save_roster(self, assignments):
+        if not self.review:
+            raise ValueError("Analyze an agent-select screenshot first")
+        if not isinstance(assignments, list) or len(assignments) != 10 or any(
+            not isinstance(item, dict) for item in assignments
+        ):
+            raise ValueError("Review all ten slots before saving")
+        cards = []
+        roster = json.loads(json.dumps(self.review["roster"]))
+        for index, (card, assignment) in enumerate(zip(self.review["cards"], assignments)):
+            ids = {p["id"] for p in roster["teams"][index // 5]["players"]}
+            if type(assignment["player_id"]) is not int or assignment["player_id"] not in ids:
+                raise ValueError(f"Select a player from the {card['side']} team for slot {card['select_slot']}")
+            if assignment["agent"] not in self.review["agents"]:
+                raise ValueError(f"Select an agent for {card['side']} slot {card['select_slot']}")
+            cards.append({**card, "player_id": assignment["player_id"], "name_match": "confirmed",
+                          "agent": {"value": assignment["agent"]}})
+        updated = update_roster(roster, cards, False)
+        target = self.workspace / f"roster-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}.json"
+        with target.open("x", encoding="utf-8") as output:
+            json.dump(updated, output, ensure_ascii=False, indent=2)
+            output.write("\n")
+        self.config["roster"] = str(target)
+        self.settings.write_text(json.dumps(self.config, indent=2) + "\n", encoding="utf-8")
+        return {"path": str(target), "next_start": True}
+
+
+def make_handler(panel):
+    class Handler(BaseHTTPRequestHandler):
+        def content(self, body, kind, status=200):
+            self.send_response(status)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def json_response(self, data, status=200):
+            self.content(json.dumps(data).encode(), "application/json; charset=utf-8", status)
+
+        def local_host(self):
+            return self.headers.get("Host") in (f"127.0.0.1:{self.server.server_port}",
+                                                f"localhost:{self.server.server_port}")
+
+        def do_GET(self):
+            if not self.local_host():
+                self.send_error(403)
+                return
+            path = urlsplit(self.path).path
+            if path == "/api/status":
+                self.json_response(panel.session.status())
+                return
+            if path == "/api/config":
+                self.json_response(panel.config)
+                return
+            static = {
+                "/": (UI / "index.html", "text/html; charset=utf-8"),
+                "/panel.css": (UI / "panel.css", "text/css; charset=utf-8"),
+                "/panel.js": (UI / "panel.js", "text/javascript; charset=utf-8"),
+                "/capture.png": (panel.preview, "image/png"),
+            }
+            item = static.get(path)
+            if item and item[0].is_file():
+                self.content(item[0].read_bytes(), item[1])
+            else:
+                self.send_error(404)
+
+        def do_POST(self):
+            origin = self.headers.get("Origin")
+            if not self.local_host() or origin != f"http://{self.headers.get('Host')}":
+                self.send_error(403)
+                return
+            path = urlsplit(self.path).path
+            if not panel.operation.acquire(blocking=False):
+                self.json_response({"error": "Another operator action is still running"}, 409)
+                return
+            try:
+                if path == "/api/upload":
+                    size = int(self.headers.get("Content-Length", 0))
+                    if not 0 < size <= 24 * 1024 * 1024:
+                        raise ValueError("Choose a PNG or JPEG screenshot up to 24 MB")
+                    image = self.rfile.read(size)
+                    if not (image.startswith(b"\x89PNG\r\n\x1a\n") or image.startswith(b"\xff\xd8\xff")):
+                        raise ValueError("Choose a PNG or JPEG screenshot")
+                    frame = cv2.imdecode(np.frombuffer(image, dtype=np.uint8), cv2.IMREAD_COLOR)
+                    if frame is None:
+                        raise ValueError("Could not decode the screenshot")
+                    self.json_response(panel.analyze(frame))
+                    return
+                size = int(self.headers.get("Content-Length", 0))
+                if not 0 <= size <= 65536 or self.headers.get_content_type() != "application/json":
+                    raise ValueError("Expected a small JSON request")
+                data = json.loads(self.rfile.read(size)) if size else {}
+                if path == "/api/config":
+                    self.json_response(panel.save_settings(data))
+                elif path == "/api/check":
+                    self.json_response(panel.check())
+                elif path == "/api/capture":
+                    self.json_response(panel.capture())
+                elif path == "/api/roster":
+                    self.json_response(panel.save_roster(data))
+                elif path == "/api/start":
+                    panel.session.start(panel.config)
+                    self.json_response(panel.session.status())
+                elif path == "/api/stop":
+                    panel.session.stop()
+                    self.json_response(panel.session.status())
+                else:
+                    self.send_error(404)
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError, cv2.error,
+                    subprocess.TimeoutExpired) as error:
+                self.json_response({"error": str(error)}, 400)
+            finally:
+                panel.operation.release()
+
+        def log_message(self, *_args):
+            pass
+
+    return Handler
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, default=8766)
+    parser.add_argument("--workspace", type=Path, default=REPO / "captures/operator")
+    args = parser.parse_args()
+    panel = Operator(args.workspace.resolve())
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(panel))
+    print(f"Spectra OCR operator panel at http://127.0.0.1:{server.server_port}/", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        panel.session.stop()
+
+
+if __name__ == "__main__":
+    main()

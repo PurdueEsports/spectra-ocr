@@ -16,6 +16,9 @@ existing gameplay input.
    PC if it will serve the vMix browser.
 3. Copy `examples/roster.json` to `roster.local.json`, then enter the tournament
    roster in HUD order. The launcher expects this file unless given `-Roster`.
+   For known teams, you can use a
+   [locked agent-select screenshot](architecture.md#agent-select-roster-preparation)
+   to fill agent picks before starting the map.
 4. Put the observer view on the selected 16:9 display. Start with borderless
    fullscreen and a 1920×1080 observer HUD. The reader supports coordinates
    scaled to 2560×1440, which still needs a live calibration check. Stay in the
@@ -32,6 +35,33 @@ Use the reported DXcam device/output indexes for multiple monitors or GPUs.
 `--check-capture` acquires a frame and reports its dimensions. It cannot confirm
 that the selected display is showing VALORANT. To test that, open Tab in an
 observer match and verify that the roster and score appear in the overlay.
+
+## Local operator panel
+
+From the repository root, start the operator panel on the reader PC:
+
+```powershell
+.\.venv\Scripts\python.exe reader\operator_panel.py
+```
+
+Open `http://127.0.0.1:8766/` on that PC. Fill in **Reader settings**, save, then
+use **Check setup**. **Capture display in 3 s** gives you time to switch to the
+locked agent-select screen. Alternatively, load a PNG or JPEG screenshot. The
+preview, OCR candidates, and portrait scores stay on the reader PC. Review the
+ten player/agent selections and save the roster for the next start. This
+preserves your existing gameplay HUD slot order.
+
+Use **Start reader** and **Stop** to control the reader and relay from the panel.
+The panel shows score, Tab visibility, event counts, and recent logs. Enter a
+local path in **Replay video** to test without Windows desktop capture. It
+processes as quickly as the reader can. Clear the path before the show.
+
+The operator panel listens on loopback. Keep using the existing LAN overlay URL
+in vMix. The vMix proxy serves the overlay and the relay stream. The panel owns
+only sessions started from its own controls, so use either the panel or the
+PowerShell launcher below for a given relay port. Stop live capture before
+capturing the desktop from the panel. Screenshot upload remains available
+during a reader session. Reviewed rosters take effect on the next start.
 
 ## Start OCR and the relay
 
