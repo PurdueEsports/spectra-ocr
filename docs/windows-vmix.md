@@ -183,6 +183,12 @@ custom match with matching players and score. It saves one PNG per match ID in
 continues if you stop the reader between maps. Keep the operator panel open
 until it finishes. Replay sessions skip automatic generation.
 
+Add `http://READER-PC:8080/postgame` as a **Web Browser** input in vMix, using
+the same host as the match overlay. Set it to 1920×1080. The page stays
+transparent until a graphic is available and checks for a new image every two
+seconds. For the PNG alone, use `http://READER-PC:8080/postgame/latest.png`.
+Both routes are on the existing Caddy server.
+
 For a manual render, set `PYTHONPATH` to the resolved `work/postgame-deps`
 directory and run `reader/postgame_graphic.py` with `--match-id UUID` or
 `--match-json PATH` (a saved HenrikDev v4 response). Use `--roster` to point
@@ -192,7 +198,7 @@ To edit a rendered player name, add `"graphicName": "Preferred spelling"`
 to that player in the roster. The graphic still matches the player's
 original name, aliases, or Riot ID. Windows renders Hangul player names
 using Malgun Gothic when it is available. To redraw an existing graphic,
-add `--replace`.
+add `--replace`. The new PNG also becomes the image served to vMix.
 Use `--spectra-group GROUP` to get the team names in HUD order from the
 configured Spectra match server for a manual render.
 

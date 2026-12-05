@@ -7,6 +7,21 @@ http://:8080 {
 		reverse_proxy 127.0.0.1:{$SPECTRA_RELAY_PORT:8765}
 	}
 
+	handle /postgame/latest.png {
+		root * ./captures/postgame
+		rewrite * /latest.png
+		header Cache-Control "no-cache"
+		file_server
+	}
+
+	@postgame_page path /postgame /postgame/
+	handle @postgame_page {
+		root * ./deploy/windows
+		rewrite * /postgame.html
+		header Cache-Control "no-cache"
+		file_server
+	}
+
 	handle {
 		root * "{$SPECTRA_FRONTEND_DIST:./work/Spectra-Frontend-VAL26/dist/spectra-frontend/browser}"
 		try_files {path} /index.html

@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+from shutil import copyfileobj
 import subprocess
 import sys
 from tempfile import NamedTemporaryFile
@@ -220,6 +221,20 @@ def watch(args, roster, key):
     return wait_for_stats(path, key, roster, args.map, score, armed_at, seen, args.wait)
 
 
+def publish_latest(archive):
+    latest = archive.with_name("latest.png")
+    pending = None
+    try:
+        with NamedTemporaryFile(dir=archive.parent, prefix=".latest-", delete=False) as temp:
+            pending = Path(temp.name)
+            with archive.open("rb") as source:
+                copyfileobj(source, temp)
+        pending.replace(latest)
+    finally:
+        if pending is not None:
+            pending.unlink(missing_ok=True)
+
+
 def spectra_team_names(group):
     frontend = REPO / "work/Spectra-Frontend-VAL26"
     dist = Path(os.environ.get("SPECTRA_FRONTEND_DIST") or frontend / "dist/spectra-frontend/browser")
@@ -269,6 +284,8 @@ def render(match, roster, generator, output_dir, *, replace=False, team_names=No
     match_id = str(UUID(match["metadata"]["match_id"]))
     target = output_dir / f"{match_id}.png"
     if target.is_file() and not replace:
+        if not target.with_name("latest.png").is_file():
+            publish_latest(target)
         return target
 
     generator = generator.resolve()
@@ -315,6 +332,7 @@ def render(match, roster, generator, output_dir, *, replace=False, team_names=No
         pending.replace(target)
     finally:
         pending.unlink(missing_ok=True)
+    publish_latest(target)
     return target
 
 
@@ -331,7 +349,7 @@ def main():
     parser.add_argument("--riot-id", help="Lookup Name#Tag or #Tag for the first roster player")
     parser.add_argument("--relay", default="http://127.0.0.1:8765/events")
     parser.add_argument("--wait", type=int, default=300, help="Seconds to wait for stats after the final round")
-    parser.add_argument("--replace", action="store_true", help="Regenerate an existing PNG")
+    parser.add_argument("--replace", action="store_true", help="Regenerate an existing PNG and update the vMix image")
     parser.add_argument("--spectra-group", help="Read both team names from this Spectra group")
     args = parser.parse_args()
     try:

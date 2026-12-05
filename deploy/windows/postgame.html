@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Latest post-game graphic</title>
+  <style>
+    html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: transparent; }
+    img { display: block; width: 100%; height: 100%; object-fit: contain; }
+  </style>
+</head>
+<body>
+  <script>
+    const graphicUrl = new URL("/postgame/latest.png", location.href);
+    let displayedVersion;
+
+    async function refreshGraphic() {
+      try {
+        const response = await fetch(graphicUrl, { method: "HEAD", cache: "no-cache" });
+        if (response.ok) {
+          const version = response.headers.get("ETag") ?? response.headers.get("Last-Modified");
+          if (version && version !== displayedVersion) {
+            const next = new Image();
+            next.alt = "Post-game stats";
+            const source = new URL(graphicUrl);
+            source.searchParams.set("v", version);
+            next.src = source.href;
+            await next.decode();
+            document.body.replaceChildren(next);
+            displayedVersion = version;
+          }
+        }
+      } catch {
+        // Keep displaying the last complete image while the server reconnects.
+      } finally {
+        setTimeout(refreshGraphic, 2000);
+      }
+    }
+
+    refreshGraphic();
+  </script>
+</body>
+</html>
