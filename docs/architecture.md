@@ -80,9 +80,13 @@ recorded timing.
   schedules at most one OCR job at a time, with `--scoreboard-hz` as an upper
   limit. Once the header is gone, the reader stops publishing scoreboard
   snapshots. The older `broadcast` layout uses fixed geometry without that
-  visibility gate. Its rows place attack on top. The Purdue layout places
-  defense on top. Changes to viewer settings or HUD layout can invalidate
-  those assumptions.
+  visibility gate. Its rows place attack on top. On the Purdue board each row
+  keeps one team for the whole map, but its tint, label, and past round icons
+  follow the current side: teal for defense, red for attack. The extractor
+  compares the red tint of the first and sixth player rows to find the
+  attacking row, keeps score memory keyed by row position, and relabels the
+  scores after halftime. Changes to viewer settings or HUD layout can
+  invalidate those assumptions.
 - **Text and icons.** The live reader keeps Tesseract loaded, caches identical
   cell masks, and retries low-confidence reads at another threshold. The
   still-image tool uses a separate multi-pass OCR path, so its results can
@@ -169,7 +173,15 @@ map list, logos, and series score still come from the production feed.
   before a confirmed round win and ignores repeated or older win events.
   It accepts regulation history when the entries are complete, agree with
   score totals, and fit the recorded side assignments. The Purdue extractor
-  currently locates only the first 12 history positions. The default round-win
+  reads all 24 regulation positions, with rounds 13 to 24 after the halftime
+  divider. A history icon is a few pixels wide, and compression makes the
+  kills icon resemble detonated. The Purdue matcher blurs the icon mask
+  slightly and only compares reasons possible for the row's side in that
+  round, which leaves kills against one alternative at a 0.02 margin. On a
+  WebP second-half screenshot it resolved 15 of 16 rounds correctly and left
+  one unresolved. Any unresolved round makes the frontend drop that snapshot's
+  history, so it depends on a later Tab frame resolving every round. The
+  default round-win
   display is generic. Overtime, automatic map reset, and automatic series
   advancement are still unverified or unimplemented.
 - **Combat details.** An unambiguously matched victim can be marked dead.

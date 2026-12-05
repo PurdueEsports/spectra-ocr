@@ -174,7 +174,6 @@ def extract(frame, assets, layout="broadcast", live_reader=None, loaded_template
             "deaths": (1310, 1342), "assists": (1364, 1392), "credits": (1616, 1713),
             "ping": (1750, 1784),
         }.items()}
-        top_side = "defense"
         hud = {key: (kind, normalized(box)) for key, (kind, box) in {
             "attacker_score": ("number", (828, 723, 854, 754)),
             "defender_score": ("number", (828, 686, 854, 716)),
@@ -213,6 +212,14 @@ def extract(frame, assets, layout="broadcast", live_reader=None, loaded_template
             select_crop = board_crop if isinstance(key, tuple) or key in board_fields else crop
             text[key] = live_reader.read(key, prepared(select_crop(box), field), field)
 
+    if layout == "purdue":
+        # The top board row keeps one team all map, but its tint follows the
+        # current side: teal while defending, red after the halftime swap.
+        def redness(y):
+            b, g, r = board_crop((820 * REFERENCE[0] / 1920, y - 6,
+                                  930 * REFERENCE[0] / 1920, y + 6)).reshape(-1, 3).mean(axis=0)
+            return r - g
+        top_side = "attack" if redness(rows[0]) > redness(rows[5]) else "defense"
     weapons, shields, outcomes = loaded_templates or (
         template_masks(assets / "weapons", "Killfeed"),
         template_masks(assets / "shields", ""),
@@ -236,6 +243,12 @@ def extract(frame, assets, layout="broadcast", live_reader=None, loaded_template
                 text[field] = live_reader.resolve_score(field, text[fallback], text[field])
             elif text[field]["value"] is None and text[fallback]["value"] is not None:
                 text[field] = dict(text[fallback], source=fallback)
+        # The score boxes are named for the first half: bottom row attacking,
+        # top row defending. Persistent scores stay keyed by row position, then
+        # the labels follow the sides after halftime.
+        if top_side == "attack":
+            text["attacker_score"], text["defender_score"] = (
+                text["defender_score"], text["attacker_score"])
     round_history = []
     attacker_score = text["attacker_score"]["value"]
     defender_score = text["defender_score"]["value"]
@@ -244,11 +257,17 @@ def extract(frame, assets, layout="broadcast", live_reader=None, loaded_template
                710, 726, 742, 758, 775, 791, 808, 824, 840, 856, 872, 888]
     history_y = (("attack_row", 391), ("defense_row", 411))
     if layout == "purdue":
-        centers = [x * REFERENCE[0] / 2560 for x in (890, 919, 948, 977, 1006, 1035, 1064, 1093, 1122, 1151, 1180, 1209)]
-        history_y = (("attack_row", 735 * REFERENCE[1] / 1440),
-                     ("defense_row", 703 * REFERENCE[1] / 1440))
+        # Fitted to icon centres on first- and second-half live boards.
+        # Rounds 13-24 start after the halftime divider.
+        centers = [(889 + 28.8 * i) * REFERENCE[0] / 2560 for i in range(12)]
+        centers += [(1265.5 + 29 * i) * REFERENCE[0] / 2560 for i in range(12)]
+        top, bottom = 703 * REFERENCE[1] / 1440, 735 * REFERENCE[1] / 1440
+        # Past icons take their row's current colour, so the attacking row is red.
+        history_y = ((("attack_row", top), ("defense_row", bottom)) if top_side == "attack"
+                     else (("attack_row", bottom), ("defense_row", top)))
     if isinstance(attacker_score, int) and isinstance(defender_score, int):
-        for index, x in enumerate(centers[:attacker_score + defender_score]):
+        played = attacker_score + defender_score
+        for index, x in enumerate(centers[:played]):
             candidates = {}
             for side, y in history_y:
                 b, g, r = cv2.split(board_crop((x - 7, y - 7, x + 8, y + 7)).astype(np.int16))
@@ -256,9 +275,20 @@ def extract(frame, assets, layout="broadcast", live_reader=None, loaded_template
                     mask = (r - g > 19) & (r - b > 7) & (r > 100)
                 else:
                     mask = (g - r > 17) & (b - r > 10) & (g > 90)
+                templates, confidence = outcomes, {"minimum": 0.52, "margin": 0.07}
+                if layout == "purdue":
+                    # Small compressed icons blur kills into detonated. A row
+                    # that attacked in this round can't win by defuse or
+                    # timeout, and a defending row can't win by detonation,
+                    # so only kills vs. one other reason is left to separate.
+                    mask = cv2.GaussianBlur(mask.astype(np.float32), (3, 3), 0)
+                    attacked = (side == "attack_row") == ((index < 12) == (played < 12))
+                    legal = {"kills", "detonated"} if attacked else {"kills", "defused", "timeout"}
+                    templates = {k: v for k, v in outcomes.items() if k in legal}
+                    confidence = {"minimum": 0.52, "margin": 0.02}
                 candidates[side] = match_icon(
-                    mask, outcomes, sorted({max(1, round(w * sx)) for w in range(6, 14)}),
-                    minimum=0.52, margin=0.07,
+                    mask, templates, sorted({max(1, round(w * sx)) for w in range(6, 14)}),
+                    **confidence,
                 )
             accepted = [side for side, result in candidates.items() if result["value"]]
             winner = accepted[0] if len(accepted) == 1 else None
