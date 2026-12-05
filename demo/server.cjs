@@ -1,11 +1,24 @@
 #!/usr/bin/env node
 // Local preview. Run with Node and the installed dependencies of the patched VAL26 checkout.
-const { createServer } = require("node:http");
+// Set SPECTRA_RELAY_PORT to stream the live reader relay at /events instead of the
+// scripted sequence. Every URL the browser receives is same-origin, so the demo
+// also works from another device when SPECTRA_LAN_IP binds it to a LAN address,
+// or behind a loopback HTTPS tunnel such as ngrok. The relay stays on loopback.
+const { createServer, request: relayRequest } = require("node:http");
 const { existsSync, readFileSync } = require("node:fs");
+const { isIP } = require("node:net");
 const path = require("node:path");
 
 const frontend = path.resolve(process.argv[2] || path.join(__dirname, "../work/Spectra-Frontend-VAL26"));
 const port = Number(process.argv[3] || 48765);
+const host = process.env.SPECTRA_LAN_IP || "127.0.0.1";
+if (!isIP(host)) {
+  throw new Error("SPECTRA_LAN_IP must be an IP address on this PC, such as its Ethernet address.");
+}
+const relayPort = process.env.SPECTRA_RELAY_PORT ? Number(process.env.SPECTRA_RELAY_PORT) : null;
+if (relayPort !== null && !(Number.isInteger(relayPort) && relayPort >= 1 && relayPort <= 65535)) {
+  throw new Error("SPECTRA_RELAY_PORT must be a TCP port between 1 and 65535.");
+}
 const browser = path.join(frontend, "dist/spectra-frontend/browser");
 if (!existsSync(path.join(browser, "index.html"))) {
   throw new Error("Build the patched VAL26 frontend before starting the demo.");
@@ -13,10 +26,12 @@ if (!existsSync(path.join(browser, "index.html"))) {
 const express = require("express");
 const { Server } = require("socket.io");
 const app = express();
+// A tunnel agent on this machine reports the public scheme in X-Forwarded-Proto.
+app.set("trust proxy", "loopback");
 const server = createServer(app);
 const io = new Server(server);
-const origin = `http://127.0.0.1:${port}`;
-const overlay = `/overlay?groupCode=DEMO&reader=${encodeURIComponent(origin + "/events")}`;
+const origin = `http://${host.includes(":") ? `[${host}]` : host}:${port}`;
+const overlay = `/overlay?groupCode=DEMO&reader=${encodeURIComponent("/events")}`;
 const fixture = JSON.parse(readFileSync(path.join(__dirname, "fixtures", "scoreboard.json"), "utf8"));
 const hudOrder = [[4, 5, 3, 2, 1], [7, 9, 6, 10, 8]];
 // The sample fixture's rows are scoreboard order. The demo roster is in portrait order.
@@ -90,9 +105,14 @@ io.on("connection", socket => {
 });
 
 app.get("/", (_request, response) => response.redirect(overlay));
-app.get("/assets/config/config.json", (_request, response) => response.json({
-  serverEndpoint: origin, mapbanEndpoint: origin, extrasEndpoint: origin, statsEndpoint: origin,
-}));
+app.get("/assets/config/config.json", (request, response) => {
+  // Point the mock Spectra endpoints at the origin the browser used: loopback,
+  // the LAN address, or a tunnel's HTTPS address.
+  const pageOrigin = `${request.protocol}://${request.get("host")}`;
+  response.json({
+    serverEndpoint: pageOrigin, mapbanEndpoint: pageOrigin, extrasEndpoint: pageOrigin, statsEndpoint: pageOrigin,
+  });
+});
 app.get("/demo-logo/:name", (request, response) => {
   const glyph = request.params.name === "north.svg"
     ? '<path d="M48 13 58 38 83 48 58 58 48 83 38 58 13 48 38 38Z" fill="#46efd5"/>'
@@ -125,8 +145,44 @@ const sequence = [
   [17, { type: "round_won", score: [2, 6], completed_round: 8, winner_display_side: "right" }],
   [22, { ...board("0:29"), data: { ...board("0:29").data, round_history_candidates: undefined } }],
 ];
+const eventStreamHeaders = { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache",
+  "X-Accel-Buffering": "no" };
+
+// Forward the loopback relay unchanged, preserving its event times. When the relay
+// stops or isn't running yet, end the stream normally so the browser's EventSource
+// retries. An error status would make EventSource stop reconnecting.
+function endForRetry(response) {
+  if (!response.headersSent) {
+    response.set(eventStreamHeaders);
+    response.write("retry: 2000\n\n");
+  }
+  response.end();
+}
+
+function streamRelay(response) {
+  const upstream = relayRequest({ host: "127.0.0.1", port: relayPort, path: "/events",
+    headers: { Accept: "text/event-stream" } }, relayResponse => {
+    if (relayResponse.statusCode !== 200) {
+      relayResponse.resume();
+      endForRetry(response);
+      return;
+    }
+    response.set(eventStreamHeaders);
+    response.flushHeaders();
+    response.write("retry: 2000\n\n");
+    relayResponse.pipe(response);
+  });
+  upstream.on("error", () => endForRetry(response));
+  response.on("close", () => upstream.destroy());
+  upstream.end();
+}
+
 app.get("/events", (_request, response) => {
-  response.set({ "Content-Type": "text/event-stream", "Cache-Control": "no-cache", "X-Accel-Buffering": "no" });
+  if (relayPort !== null) {
+    streamRelay(response);
+    return;
+  }
+  response.set(eventStreamHeaders);
   response.flushHeaders();
   const timers = sequence.map(([seconds, event]) => setTimeout(() => {
     response.write(`data: ${JSON.stringify({ time: seconds, ...event })}\n\n`);
@@ -139,4 +195,7 @@ app.get("/events", (_request, response) => {
 });
 app.use(express.static(browser));
 app.get("*", (_request, response) => response.sendFile(path.join(browser, "index.html")));
-server.listen(port, "127.0.0.1", () => console.log(`Demo ready: ${origin}${overlay}`));
+server.listen(port, host, () => {
+  const source = relayPort === null ? "scripted events" : `live relay on 127.0.0.1:${relayPort}`;
+  console.log(`Demo ready with ${source}: ${origin}${overlay}`);
+});

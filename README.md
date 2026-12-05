@@ -114,6 +114,35 @@ Open [the local preview](http://127.0.0.1:48765/). Refresh to replay the scripte
 buy, combat, spike plant, and round-win sequence. The demo uses fictional teams,
 players, and scoreboard data.
 
+To show live reader events with the demo's fictional teams, start the relay
+first, then start the demo with `SPECTRA_RELAY_PORT` set to the relay port. The
+demo forwards the relay at its own `/events`, so the same overlay URL works:
+
+```powershell
+$env:SPECTRA_RELAY_PORT = '8765'
+npm --prefix demo start
+```
+
+The demo listens on loopback. Every endpoint the page uses is same-origin, so
+other devices can open it when you bind it to this PC's LAN address with
+`SPECTRA_LAN_IP`. The relay itself stays on loopback:
+
+```powershell
+$env:SPECTRA_LAN_IP = '192.168.1.50' # Replace with this PC's LAN IP.
+$env:SPECTRA_RELAY_PORT = '8765'
+npm --prefix demo start
+```
+
+Then open `http://192.168.1.50:48765/overlay?groupCode=DEMO&reader=%2Fevents`
+from this PC or another device on the network. The demo answers only on that
+address, so `127.0.0.1` stops working until you clear `SPECTRA_LAN_IP`. Allow
+inbound TCP 48765 in Windows Firewall for that network only, because anyone who
+can reach the port can view the overlay and its event stream. The overlay
+reconnects to the event stream after a relay restart.
+
+You can also publish the loopback demo through an HTTPS tunnel that runs on this
+PC, such as `ngrok http 48765`. Use the tunnel's address with the same path.
+
 ## Current coverage
 
 Scoreboard layouts and the top HUD are calibrated to recorded observer frames.

@@ -26,7 +26,7 @@ flowchart LR
 | [`reader/reader_relay.py`](../reader/reader_relay.py) | Roster validation, live fan-out, and timed replay via Server-Sent Events |
 | [`reader/operator_panel.py`](../reader/operator_panel.py) | Local browser controls for the reader and relay, diagnostics, and manual roster review |
 | [`integrations/val26/observer-reader.patch`](../integrations/val26/observer-reader.patch) | Frontend subscription, state merge, and display changes |
-| [`demo/server.cjs`](../demo/server.cjs) | Mock Spectra Socket.IO server, timed reader events, and demo HTTP routes |
+| [`demo/server.cjs`](../demo/server.cjs) | Mock Spectra Socket.IO server, timed reader events or a forwarded live relay, and demo HTTP routes |
 
 ## Agent-select roster preparation
 
