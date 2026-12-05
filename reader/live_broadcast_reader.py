@@ -440,16 +440,14 @@ class RoundWinDetector:
         if self.hits < 3:
             return None
         previous = self.score
-        if previous is None or previous == candidate:
-            self.score = candidate
-            return None
-        delta = tuple(current - old for current, old in zip(candidate, previous))
-        if delta not in ((1, 0), (0, 1)):
-            # A skipped round, side swap, or map reset can change both
-            # slots. Reacquire the baseline without inventing a winner.
-            self.score = candidate
+        if previous == candidate:
             return None
         self.score = candidate
+        delta = tuple(current - old for current, old in zip(candidate, previous)) if previous else ()
+        if delta not in ((1, 0), (0, 1)):
+            # Publish a stable baseline after startup or a score jump. It
+            # can bring a resumed overlay up to date without inventing a winner.
+            return {"type": "hud_score", "score": list(candidate)}
         return {"type": "round_won", "source": "hud_score",
                 "winner_display_side": "left" if delta[0] else "right",
                 "previous_score": list(previous), "score": list(candidate),
@@ -531,6 +529,7 @@ def main():
     parser.add_argument("--health-bars", action="store_true", help="Read approximate fill from the top-HUD bars")
     parser.add_argument("--kill-names", action="store_true", help="Read victim names from confirmed supported kill-feed rows")
     parser.add_argument("--round-wins", action="store_true", help="Read score increments from the standard 1080p observer HUD")
+    parser.add_argument("--time-origin", type=float, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.list_displays:
         try:
@@ -590,7 +589,8 @@ def main():
         rounds = RoundWinDetector(event_ocr) if args.round_wins else None
         clock = HudClockDetector(event_ocr) if read_hud_clock else None
         health = HudHealthBars() if args.health_bars else None
-        read_frames(args, capture, is_live, fps, reader, event_ocr, rounds, clock, health, fast, detector, templates)
+        read_frames(args, capture, is_live, fps, reader, event_ocr, rounds, clock, health, fast, detector, templates,
+                    time_origin=args.time_origin)
     except (RuntimeError, OSError, IndexError, ValueError) as error:
         parser.error(str(error))
     finally:
@@ -602,8 +602,9 @@ def main():
             reader.close()
 
 
-def read_frames(args, capture, is_live, fps, reader, event_ocr, rounds, clock, health, fast, detector, templates):
-    started = time.monotonic()
+def read_frames(args, capture, is_live, fps, reader, event_ocr, rounds, clock, health, fast, detector, templates,
+                time_origin=None):
+    started = time.monotonic() if time_origin is None else time_origin
     next_board = 0.0
     frame_number = 0
     def run_scoreboard(frame, timestamp, offset):
@@ -637,8 +638,10 @@ def read_frames(args, capture, is_live, fps, reader, event_ocr, rounds, clock, h
             if rounds is not None:
                 result = rounds.scan(frame, timestamp)
                 if result is not None:
+                    if result["type"] == "hud_score":
+                        result["spike_planted"] = fast.planted
                     print(json.dumps({"time": timestamp, **result}), flush=True)
-                    if fast.planted:
+                    if result["type"] == "round_won" and fast.planted:
                         fast.planted = False
                         fast.spike_seen = 0
                         print(json.dumps({"time": timestamp, "type": "planted_indicator_cleared",

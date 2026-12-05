@@ -24,10 +24,11 @@ async function request(path, body, contentType = "application/json") {
 }
 
 function updateButtons() {
-  for (const id of ["start", "stop", "capture", "upload", "check", "save-settings", "save-roster"]) {
+  for (const id of ["start", "new-map", "stop", "capture", "upload", "check", "save-settings", "save-roster"]) {
     element(id).disabled = busy;
   }
   element("start").disabled ||= running;
+  element("new-map").disabled ||= running;
   element("stop").disabled ||= !running;
   element("capture").disabled ||= running;
   element("map-choice").disabled = element("apply-map").disabled = busy || !mapReady;
@@ -164,6 +165,11 @@ element("start").addEventListener("click", perform(async () => {
   renderStatus(await request("/api/start", {}));
   report("Reader start requested. Watch the status and logs.");
 }, "Starting reader…"));
+
+element("new-map").addEventListener("click", perform(async () => {
+  renderStatus(await request("/api/start", { new_map: true }));
+  report("New map started. Previous gameplay stats cleared.");
+}, "Starting new map…"));
 
 element("stop").addEventListener("click", perform(async () => {
   renderStatus(await request("/api/stop", {}));

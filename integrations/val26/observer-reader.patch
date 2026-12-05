@@ -241,10 +241,10 @@ index a02836e..1c37c48 100644
    private jsonToMap(json: string): Map<string, string> {
 diff --git a/src/app/services/observer-reader.ts b/src/app/services/observer-reader.ts
 new file mode 100644
-index 0000000..8d3d5ea
+index 0000000..a17c7ab
 --- /dev/null
 +++ b/src/app/services/observer-reader.ts
-@@ -0,0 +1,620 @@
+@@ -0,0 +1,652 @@
 +import type { IMatchData, IPlayerData, IRoundReason } from "./Types";
 +
 +type Side = "attack" | "defense";
@@ -284,6 +284,7 @@ index 0000000..8d3d5ea
 +  | { type: "reader_reset" }
 +  | { type: "current_map"; map: string | null }
 +  | { type: "scoreboard"; data: Snapshot }
++  | { type: "hud_score"; score: Pair; spike_planted?: boolean }
 +  | { type: "round_clock"; time: number; seconds: number | null }
 +  | { type: "approximate_health"; left: (number | null)[]; right: (number | null)[] }
 +  | {
@@ -652,8 +653,39 @@ index 0000000..8d3d5ea
 +      case "planted_indicator_cleared":
 +        this.spike = false;
 +        return true;
++      case "hud_score": {
++        const score = event.score;
++        if (
++          score.length !== 2 ||
++          score.some((value) => !Number.isInteger(value) || value < 0) ||
++          (typeof event.time === "number" && event.time < (this.lastRoundWinTime ?? -Infinity))
++        ) return false;
++        const previous = this.score;
++        if (previous) {
++          if (score[0] < previous[0] || score[1] < previous[1] ||
++              (score[0] === previous[0] && score[1] === previous[1])) return false;
++          // A round ended while capture was away. Keep confirmed history
++          // and cumulative stats, and let fresh cues establish the new round.
++          this.alive.clear();
++          this.health = undefined;
++          this.buyCredits.clear();
++          this.spike = event.spike_planted === true;
++          this.plantedThisRound = this.spike;
++          this.phase = this.spike ? "combat" : undefined;
++          this.lastClock = undefined;
++          this.winner = undefined;
++          if (typeof event.time === "number") this.lastRoundWinTime = event.time;
++        }
++        this.score = score;
++        this.completedRound = score[0] + score[1];
++        this.active = true;
++        return true;
++      }
 +      case "round_won":
-+        if (this.completedRound !== undefined && event.completed_round <= this.completedRound)
++        if (
++          (this.completedRound !== undefined && event.completed_round <= this.completedRound) ||
++          (this.score && (event.score[0] < this.score[0] || event.score[1] < this.score[1]))
++        )
 +          return false;
 +        if (typeof event.time === "number") this.lastRoundWinTime = event.time;
 +        this.buyCredits.clear();

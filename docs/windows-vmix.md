@@ -53,9 +53,12 @@ preserves your existing gameplay HUD slot order.
 
 The panel starts the relay when it opens and keeps it running until the panel
 closes, so the overlay stays connected between matches. Use **Start reader**
-and **Stop** to control the reader. Starting the reader sends the saved roster
-and clears the previous match's gameplay state. Stopping it, or the reader
-exiting, clears that state again. A relay port change takes effect at the next
+and **Stop** to control the reader. Stopping the reader holds the last score,
+player stats, and round history on the overlay. **Start reader** resumes that
+state with the saved roster when the map and HUD roster slots still match.
+Choose **Start new map** to clear gameplay state, including when two maps in
+a row use the same map name. A different map, different players or HUD slot
+order, or replay video also starts with a clean state. A relay port change takes effect at the next
 reader start or map change while the reader is stopped. The panel shows score, Tab visibility, event counts, and recent logs. Enter a
 local path in **Replay video** to test without Windows desktop capture. It
 processes as quickly as the reader can. Clear the path before the show.

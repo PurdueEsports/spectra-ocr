@@ -67,7 +67,9 @@ status or modify the relay mid-map.
 
 The live reader accepts an OpenCV camera index, a video path, or a Windows
 DXcam display index via `--desktop`. For camera and desktop input, `time` is
-elapsed monotonic time since capture started. For video input it is the
+elapsed monotonic time since capture started. The operator panel keeps the same
+origin across reader restarts on one map, so later captures keep their ordering.
+For video input it is the
 frame index divided by the reported FPS. This assumes a constant frame rate for
 recorded timing.
 
@@ -143,14 +145,15 @@ can omit `time`.
 | `scoreboard_visibility` | Boolean `visible`. Useful for checking Tab detection independently of the frontend's buy/combat phase. |
 | `round_clock` | Confirmed Purdue top-HUD countdown in whole `seconds`, or `null` when the clock becomes unreadable. Captured independently of Tab. |
 | `round_won` | `previous_score` and `score` in HUD left/right order, `winner_display_side`, `completed_round`, and `source: "hud_score"`. This event contains the winning display side. The win reason can come later from the scoreboard. |
+| `hud_score` | Confirmed `score` in HUD left/right order on startup or after a score jump, with current planted-spike evidence. No winner is inferred. |
 | `spike_planted`, `planted_indicator_cleared` | Planted icon appearance and clearance. Clearance can be caused by a confirmed round win or the icon remaining absent. Use round-history evidence to distinguish a detonation from a defuse. |
 | `kill_feed_candidate` | Candidate weapon match. Purdue provides a slot, killer color, and victim crop; `--kill-names` can add `victim` and `victim_review`. A candidate may still lack a roster match. |
 | `approximate_health` | `left` and `right`, five slots each. Values are fractions from 0 to 1 or `null`. |
 | `reader_reset`, `roster` | Clears reader state or provides stable numeric IDs, names, agent asset keys, and the initial attacker team. See the [example roster](../examples/roster.json). |
 | `current_map` | Operator-selected current map asset name, or `map: null` to use the Spectra value. Independent of capture timestamps and gameplay resets. |
 
-In live mode the relay caches the latest board snapshot, HUD clock, HP state,
-round win, and spike state for new subscribers. It sends a reset and optional roster on
+In live mode the relay caches the latest board snapshot, HUD clock and score,
+HP state, round win, and spike state for new subscribers. It sends a reset and optional roster on
 connection. Reconnects don't replay the full kill history. End of stdin resets
 the live feed. Replay mode starts each client at the beginning of the requested
 file or clip and schedules events by their capture times.

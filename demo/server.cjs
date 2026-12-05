@@ -137,6 +137,7 @@ const sequence = [
   [0, { type: "roster", roster }],
   [0, board("0:18")],
   [0.1, { type: "round_clock", seconds: 18 }],
+  [0.2, { type: "hud_score", score: [2, 5] }],
   [0.3, { type: "approximate_health", left: [1, 1, 1, 1, 1], right: [1, 1, 1, 1, 1] }],
   [7, { type: "round_clock", seconds: 99 }],
   [8, { type: "approximate_health", left: [1, 0.8, 0.9, 1, 0.4], right: [1, 0.7, 1, 0.6, 0.2] }],
@@ -144,6 +145,7 @@ const sequence = [
   [12, { type: "spike_planted" }],
   [13, { type: "approximate_health", left: [0.6, 0.8, 0.9, 0.4, null], right: [0.9, 0.3, 1, 0.2, 0.2] }],
   [17, { type: "round_won", score: [2, 6], completed_round: 8, winner_display_side: "right" }],
+  [21, { type: "hud_score", score: [2, 6] }],
   [22, { type: "round_clock", seconds: 29 }],
 ];
 const eventStreamHeaders = { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache",

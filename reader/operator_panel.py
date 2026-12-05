@@ -126,6 +126,7 @@ class PostgameJob:
 class ReaderSession:
     def __init__(self):
         self.reader = self.relay = None
+        self.forwarder = None
         self.relay_port = None
         self.lock = Lock()
         self.relay_input = Lock()
@@ -137,6 +138,8 @@ class ReaderSession:
         self.roster = None
         self.stopped_by_operator = False
         self.current_map = None
+        self.map_key = None
+        self.time_origin = None
         self.postgame = None
         self.latest_postgame = None
 
@@ -179,11 +182,23 @@ class ReaderSession:
             return False
         return True
 
-    def start(self, config, current_map):
+    def start(self, config, current_map, *, new_map=False):
         if self.running():
             raise ValueError("A reader session is already running")
+        if self.forwarder is not None:
+            self.forwarder.join(timeout=3)
+            if self.forwarder.is_alive():
+                raise ValueError("The previous reader is still finishing. Try again in a moment.")
         paths = {key: project_path(config[key]) for key in ("assets", "spike_template")}
         roster = load_roster(project_path(config["roster"]))
+        map_key = None if config["video"] else (
+            current_map,
+            tuple(tuple((p["id"], p["name"]) for p in team["players"])
+                  for team in roster["roster"]["teams"]),
+        )
+        resume = (not new_map and map_key is not None and map_key == self.map_key
+                  and self.relay_running() and config["relay_port"] == self.relay_port)
+        time_origin = self.time_origin if resume else time.monotonic()
         command = [sys.executable, str(REPO / "reader/live_broadcast_reader.py")]
         if config["video"]:
             source = project_path(config["video"])
@@ -194,33 +209,37 @@ class ReaderSession:
             if os.name != "nt":
                 raise ValueError("Desktop capture requires Windows. Use a recording to test on this machine.")
             command += ["--desktop", str(config["display"]), "--adapter", str(config["adapter"]),
-                        "--capture-fps", str(config["fps"])]
+                        "--capture-fps", str(config["fps"]), "--time-origin", str(time_origin)]
         command += ["--assets", str(paths["assets"]), "--spike-template", str(paths["spike_template"]),
                     "--round-wins", "--health-bars", "--kill-names"]
         for key in ("tesseract_library", "tessdata"):
             if config[key]:
                 command += ["--" + key.replace("_", "-"), str(project_path(config[key]))]
         env = dict(os.environ, PYTHONUTF8="1")
+        self.ensure_relay(config, current_map)
+        reader = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        # The relay follows a new-map reset with the roster just supplied.
+        if not self.send(roster) or (not resume and not self.send({"type": "reader_reset"})):
+            self.end(reader)
+            raise ValueError("The relay is not accepting events. Check the relay log.")
+        self.reader = reader
+        self.map_key = map_key
+        self.time_origin = time_origin
         with self.lock:
             self.counts.clear()
             self.logs.clear()
-            self.events.clear()
-            self.last_event = self.board_visible = self.last_score = None
+            if not resume:
+                self.last_score = None
+                self.events.clear()
+            self.last_event = self.board_visible = None
             self.roster = str(project_path(config["roster"]))
             self.stopped_by_operator = False
-        self.ensure_relay(config, current_map)
-        # Roster first, so the relay follows the reset with this match's roster.
-        if not (self.send(roster) and self.send({"type": "reader_reset"})):
-            raise ValueError("The relay is not accepting events. Check the relay log.")
-        try:
-            self.reader = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        except OSError:
-            self.stop(operator_requested=False)
-            raise
+            self.current_map = current_map
         self.postgame = (PostgameJob(roster["roster"], config)
                          if config["postgame_enabled"] and not config["video"] else None)
         Thread(target=self.collect_logs, args=("reader", self.reader), daemon=True).start()
-        Thread(target=self.forward, args=(self.reader, self.relay, self.postgame), daemon=True).start()
+        self.forwarder = Thread(target=self.forward, args=(self.reader, self.relay, self.postgame), daemon=True)
+        self.forwarder.start()
 
     def collect_logs(self, label, process):
         with process.stderr as incoming:
@@ -252,8 +271,11 @@ class ReaderSession:
                         self.last_event = time.monotonic()
                         if kind == "scoreboard_visibility":
                             self.board_visible = event["visible"]
+                        if kind in ("round_won", "hud_score"):
+                            score = event["score"]
+                            if self.last_score is None or all(new >= old for new, old in zip(score, self.last_score)):
+                                self.last_score = score
                         if kind == "round_won":
-                            self.last_score = event["score"]
                             if postgame and (score := graphics.final_score(event)):
                                 if postgame.finish(self.current_map, score):
                                     self.latest_postgame = postgame
@@ -271,10 +293,6 @@ class ReaderSession:
             finally:
                 if postgame:
                     postgame.cancel_if_unfinished()
-                # The relay stays up for the next session. Clear this
-                # session's gameplay state the way a relay EOF would.
-                if self.relay is relay:
-                    self.send({"type": "reader_reset"})
 
     @staticmethod
     def end(process):
@@ -593,7 +611,9 @@ def make_handler(panel):
                 elif path == "/api/roster":
                     self.json_response(panel.save_roster(data))
                 elif path == "/api/start":
-                    panel.session.start(panel.config, panel.current_map)
+                    if not isinstance(data, dict):
+                        raise ValueError("Expected reader start settings")
+                    panel.session.start(panel.config, panel.current_map, new_map=data.get("new_map") is True)
                     self.json_response(panel.session.status())
                 elif path == "/api/stop":
                     panel.session.stop()
