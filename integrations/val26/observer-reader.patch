@@ -1,8 +1,8 @@
 diff --git a/README.md b/README.md
-index ab8fecd..c99f1ce 100644
+index ab8fecd..9dc6e20 100644
 --- a/README.md
 +++ b/README.md
-@@ -64,3 +64,54 @@ After that you can start the frontend by running `docker compose up -d` and the
+@@ -64,3 +64,55 @@ After that you can start the frontend by running `docker compose up -d` and the
  # DISCLAIMER
  
  Spectra-Frontend isn't endorsed by Riot Games and doesn't reflect the views or opinions of Riot Games or anyone officially involved in producing or managing Riot Games properties. Riot Games, and all associated properties are trademarks or registered trademarks of Riot Games, Inc.
@@ -52,8 +52,9 @@ index ab8fecd..c99f1ce 100644
 +mark a roster player dead.
 +Spend is the net credit drop from the first readable credit snapshot in that buy
 +phase. It includes refunds and cannot recover purchases made before that snapshot.
-+Unresolved kill candidates do not modify players. Round-phase inference is based
-+on the HUD clock and confirmed events. The initial short-clock phase is a buy-phase
++Unresolved kill candidates do not modify players. The Purdue reader supplies
++clock samples with Tab closed. Round-phase inference uses those samples and
++confirmed events. The initial short-clock phase is a buy-phase
 +assumption when using a configured roster. Round-win banners use the generic title.
 +Current limitations include automatic roster lookup, live win-reason and map-end
 +handoff, observer-specific slot-order changes, and ability charges.
@@ -240,10 +241,10 @@ index a02836e..1c37c48 100644
    private jsonToMap(json: string): Map<string, string> {
 diff --git a/src/app/services/observer-reader.ts b/src/app/services/observer-reader.ts
 new file mode 100644
-index 0000000..5220942
+index 0000000..8d3d5ea
 --- /dev/null
 +++ b/src/app/services/observer-reader.ts
-@@ -0,0 +1,587 @@
+@@ -0,0 +1,620 @@
 +import type { IMatchData, IPlayerData, IRoundReason } from "./Types";
 +
 +type Side = "attack" | "defense";
@@ -283,6 +284,7 @@ index 0000000..5220942
 +  | { type: "reader_reset" }
 +  | { type: "current_map"; map: string | null }
 +  | { type: "scoreboard"; data: Snapshot }
++  | { type: "round_clock"; time: number; seconds: number | null }
 +  | { type: "approximate_health"; left: (number | null)[]; right: (number | null)[] }
 +  | {
 +      type: "round_won";
@@ -377,6 +379,7 @@ index 0000000..5220942
 +  private winner?: number;
 +  private observed = "";
 +  private lastClock?: number;
++  private lastHudClockTime?: number;
 +  private active = false;
 +  private history = new Map<number, RoundOutcome>();
 +  private lastRoundWinTime?: number;
@@ -401,6 +404,7 @@ index 0000000..5220942
 +    this.winner = undefined;
 +    this.observed = "";
 +    this.lastClock = undefined;
++    this.lastHudClockTime = undefined;
 +    this.active = false;
 +    this.history.clear();
 +    this.lastRoundWinTime = undefined;
@@ -482,6 +486,36 @@ index 0000000..5220942
 +        .map((player) => ({ player, index })),
 +    );
 +    return matches.length === 1 ? matches[0] : undefined;
++  }
++
++  private updatePhaseFromClock(seconds: number, fromHud: boolean) {
++    const previousPhase = this.phase;
++    const combat = fromHud ? seconds > 60 : seconds >= 60;
++    if (this.phase === "end") {
++      if (!fromHud && seconds > (this.lastClock ?? Infinity) + 8) {
++        this.phase = combat ? "combat" : "shopping";
++      } else if (fromHud) {
++        // Previous-round time can remain visible during the win animation.
++        // Look for a fresh buy countdown or a jump to the new combat clock.
++        const jumped = this.lastClock !== undefined && seconds > this.lastClock + 8;
++        if (seconds >= 90 && jumped) {
++          this.phase = "combat";
++        } else if (
++          seconds > 8 && seconds <= 50 &&
++          (jumped || this.lastClock === undefined || this.lastClock > 60)
++        ) {
++          this.phase = "shopping";
++        }
++      }
++    } else if (combat) {
++      this.phase = "combat";
++    } else if (this.phase === undefined && this.roster && (!fromHud || seconds <= 50)) {
++      this.phase = "shopping";
++    }
++    this.lastClock = seconds;
++    if (this.phase === previousPhase) return false;
++    this.active = true;
++    return true;
 +  }
 +
 +  receive(event: ReaderEvent, base: IMatchData): boolean {
@@ -574,20 +608,8 @@ index 0000000..5220942
 +        this.acceptHistory(data.round_history_candidates, base, snapshotAttack);
 +        const clock = data.hud["clock"]?.value;
 +        const parts = typeof clock === "string" ? /^(\d+):([0-5]\d)$/.exec(clock) : null;
-+        if (parts && !this.spike) {
-+          const seconds = Number(parts[1]) * 60 + Number(parts[2]);
-+          if (
-+            this.phase === "end" &&
-+            this.lastClock !== undefined &&
-+            seconds > this.lastClock + 8
-+          ) {
-+            this.phase = seconds >= 60 ? "combat" : "shopping";
-+          } else if (this.phase !== "end" && seconds >= 60) {
-+            this.phase = "combat";
-+          } else if (this.phase === undefined && this.roster) {
-+            this.phase = "shopping";
-+          }
-+          this.lastClock = seconds;
++        if (parts && !this.spike && this.lastHudClockTime === undefined) {
++          this.updatePhaseFromClock(Number(parts[1]) * 60 + Number(parts[2]), false);
 +        }
 +        if (this.phase === "shopping") {
 +          for (const row of data.players) {
@@ -605,6 +627,18 @@ index 0000000..5220942
 +        }
 +        return true;
 +      }
++      case "round_clock":
++        if (event.time <= Math.max(this.lastHudClockTime ?? -Infinity, this.lastRoundWinTime ?? -Infinity))
++          return false;
++        this.lastHudClockTime = event.time;
++        if (this.spike) return false;
++        if (event.seconds === null) {
++          if (this.phase === "end") this.lastClock = undefined;
++          return false;
++        }
++        if (!Number.isInteger(event.seconds) || event.seconds < 0 || event.seconds > 105)
++          return false;
++        return this.updatePhaseFromClock(event.seconds, true);
 +      case "approximate_health":
 +        if (event.left.length !== 5 || event.right.length !== 5) return false;
 +        this.health = [event.left, event.right];
@@ -628,10 +662,10 @@ index 0000000..5220942
 +        this.completedRound = event.completed_round;
 +        this.winner = event.winner_display_side === "left" ? 0 : 1;
 +        this.appendRound(event.completed_round, this.winner, base);
++        if (this.lastHudClockTime === undefined || this.plantedThisRound) this.lastClock = 0;
 +        this.plantedThisRound = false;
 +        this.phase = "end";
 +        this.spike = false;
-+        this.lastClock = 0;
 +        this.alive.clear();
 +        return true;
 +      case "kill_feed_candidate": {

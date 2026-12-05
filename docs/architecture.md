@@ -141,6 +141,7 @@ can omit `time`.
 | --- | --- |
 | `scoreboard` | `data.hud`, `data.players`, and `data.round_history_candidates`. Text cells carry `value`, OCR `votes`, and `review`. Icon cells carry `value`, similarity-ranked `candidates`, and `review`. Unresolved values can be `null`. |
 | `scoreboard_visibility` | Boolean `visible`. Useful for checking Tab detection independently of the frontend's buy/combat phase. |
+| `round_clock` | Confirmed Purdue top-HUD countdown in whole `seconds`, or `null` when the clock becomes unreadable. Captured independently of Tab. |
 | `round_won` | `previous_score` and `score` in HUD left/right order, `winner_display_side`, `completed_round`, and `source: "hud_score"`. This event contains the winning display side. The win reason can come later from the scoreboard. |
 | `spike_planted`, `planted_indicator_cleared` | Planted icon appearance and clearance. Clearance can be caused by a confirmed round win or the icon remaining absent. Use round-history evidence to distinguish a detonation from a defuse. |
 | `kill_feed_candidate` | Candidate weapon match. Purdue provides a slot, killer color, and victim crop; `--kill-names` can add `victim` and `victim_review`. A candidate may still lack a roster match. |
@@ -148,8 +149,8 @@ can omit `time`.
 | `reader_reset`, `roster` | Clears reader state or provides stable numeric IDs, names, agent asset keys, and the initial attacker team. See the [example roster](../examples/roster.json). |
 | `current_map` | Operator-selected current map asset name, or `map: null` to use the Spectra value. Independent of capture timestamps and gameplay resets. |
 
-In live mode the relay caches the latest board snapshot, HP state, round win,
-and spike state for new subscribers. It sends a reset and optional roster on
+In live mode the relay caches the latest board snapshot, HUD clock, HP state,
+round win, and spike state for new subscribers. It sends a reset and optional roster on
 connection. Reconnects don't replay the full kill history. End of stdin resets
 the live feed. Replay mode starts each client at the beginning of the requested
 file or clip and schedules events by their capture times.
@@ -185,13 +186,13 @@ map list, logos, and series score still come from the production feed.
   Net buy spend is measured from the first readable credit balance in that
   buy phase. Purchases before that read can't be recovered. Weapon and ult
   values become stale when Tab stays closed.
-- **Phase.** Scoreboard clock readings of at least one minute imply combat.
-  After a confirmed end, a clock reset can move the overlay to the next buy
-  phase. An initial short clock with a configured roster is treated as buy.
-  Short clocks can also occur in late combat. The current clock samples come
-  through the Tab-open snapshot path, so closing Tab can stall phase
-  transitions even while other events arrive. A dedicated phase cue is the
-  next improvement for a single-observer setup.
+- **Phase.** The Purdue reader samples the top-HUD clock about five times a
+  second and confirms matching reads before emitting a change. A clock above
+  one minute switches the overlay from buy to combat even with Tab closed.
+  A short clock cannot switch active combat back to buy. After a confirmed
+  round end, a fresh countdown can start the next buy phase. Scoreboard clock
+  samples remain a fallback for older readers and the fixed broadcast layout.
+  The replay viewer can omit the clock entirely.
 - **Rounds and history.** The frontend rejects scoreboard snapshots captured
   before a confirmed round win and ignores repeated or older win events.
   The frontend accepts readable regulation outcomes that fit the score totals

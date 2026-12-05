@@ -43,7 +43,7 @@ class LiveFeed:
             kind = event.get("type")
             if kind == "roster":
                 self.roster = event
-            if kind in ("scoreboard", "approximate_health", "round_won", "current_map"):
+            if kind in ("scoreboard", "approximate_health", "round_won", "round_clock", "current_map"):
                 self.latest[kind] = self.sequence, event
             elif kind in ("spike_planted", "planted_indicator_cleared"):
                 self.latest["spike"] = self.sequence, event

@@ -172,7 +172,7 @@ class ReaderSession:
                             score = [hud.get(f"hud_{side}_score", {}).get("value") for side in ("left", "right")]
                             if all(isinstance(value, int) for value in score):
                                 self.last_score = score
-                        if kind not in ("scoreboard", "approximate_health"):
+                        if kind not in ("scoreboard", "approximate_health", "round_clock"):
                             self.events.append({key: event[key] for key in
                                                 ("type", "time", "visible", "score", "victim") if key in event})
             except (BrokenPipeError, OSError):

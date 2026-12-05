@@ -15,6 +15,7 @@ import cv2
 import numpy as np
 
 REFERENCE = (1432, 807)
+PURDUE_CLOCK_1440P = (1231, 39, 1326, 87)
 ROW_Y = [264, 290, 315, 341, 366, 437, 462, 488, 514, 539]
 CELLS = {
     "name": (478, 570), "ultimate": (628, 675), "kills": (701, 724),
@@ -182,7 +183,7 @@ def extract(frame, assets, layout="broadcast", live_reader=None, loaded_template
             "observed_armor": ("number", (725, 1353, 757, 1385)),
             "scoreboard_header": ("name", (824, 417, 1790, 449)),
             "spike_hud_label": ("name", (2300, 811, 2399, 849)),
-            "clock": ("clock", (1231, 39, 1326, 87)),
+            "clock": ("clock", PURDUE_CLOCK_1440P),
             "hud_left_score": ("hud_score", (1082, 42, 1115, 83)),
             "hud_right_score": ("hud_score", (1449, 42, 1482, 83)),
         }.items()}

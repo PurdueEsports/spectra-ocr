@@ -14,7 +14,7 @@ import time
 import cv2
 import numpy as np
 
-from extract_broadcast_frame import FORMATS, REFERENCE, extract, match_icon, template_masks
+from extract_broadcast_frame import FORMATS, PURDUE_CLOCK_1440P, REFERENCE, extract, match_icon, template_masks
 from windows_capture import DesktopCapture, dxcam_module
 
 
@@ -456,6 +456,38 @@ class RoundWinDetector:
                 "completed_round": sum(candidate)}
 
 
+class HudClockDetector:
+    """Publish a confirmed top-HUD clock independently of the scoreboard."""
+
+    def __init__(self, ocr):
+        self.ocr = ocr
+        self.next_read = 0.0
+        self.pending = None
+        self.confirmed = None
+
+    def scan(self, frame, timestamp):
+        if timestamp + 1e-8 < self.next_read:
+            return None
+        self.next_read = timestamp + .2
+        height, width = frame.shape[:2]
+        left, top, right, bottom = PURDUE_CLOCK_1440P
+        crop = frame[round(top * height / 1440):round(bottom * height / 1440),
+                     round(left * width / 2560):round(right * width / 2560)]
+        reading = self.ocr.read("round_clock", crop, "clock")
+        seconds = None
+        if not reading["review"] and reading["value"]:
+            minutes, remainder = map(int, reading["value"].split(":"))
+            candidate = minutes * 60 + remainder
+            if candidate <= 105:
+                seconds = candidate
+        stable = seconds == self.pending
+        self.pending = seconds
+        if not stable or seconds == self.confirmed:
+            return None
+        self.confirmed = seconds
+        return {"type": "round_clock", "time": timestamp, "seconds": seconds}
+
+
 class PurdueBoardDetector:
     def __init__(self):
         path = Path(__file__).with_name("templates") / "purdue-board-header.png"
@@ -491,7 +523,7 @@ def main():
     parser.add_argument("--assets", type=Path)
     parser.add_argument("--spike-template", type=Path)
     parser.add_argument("--layout", choices=("broadcast", "purdue"), default="purdue")
-    parser.add_argument("--events-only", action="store_true", help="Replay the fast event checks without OCR")
+    parser.add_argument("--events-only", action="store_true", help="Skip scoreboard OCR")
     parser.add_argument("--scoreboard-hz", type=float, default=4)
     parser.add_argument("--tesseract-library", help="Path to the Tesseract shared library or DLL")
     parser.add_argument("--tessdata", type=Path)
@@ -552,11 +584,13 @@ def main():
         detector = PurdueBoardDetector() if args.layout == "purdue" and not args.events_only else None
         if not args.events_only:
             reader = PersistentOCR(args.tesseract_library, args.tessdata, args.language)
-        if args.round_wins or args.kill_names:
+        read_hud_clock = args.layout == "purdue" and (not args.events_only or args.round_wins)
+        if args.round_wins or args.kill_names or read_hud_clock:
             event_ocr = PersistentOCR(args.tesseract_library, args.tessdata, args.language)
         rounds = RoundWinDetector(event_ocr) if args.round_wins else None
+        clock = HudClockDetector(event_ocr) if read_hud_clock else None
         health = HudHealthBars() if args.health_bars else None
-        read_frames(args, capture, is_live, fps, reader, event_ocr, rounds, health, fast, detector, templates)
+        read_frames(args, capture, is_live, fps, reader, event_ocr, rounds, clock, health, fast, detector, templates)
     except (RuntimeError, OSError, IndexError, ValueError) as error:
         parser.error(str(error))
     finally:
@@ -568,7 +602,7 @@ def main():
             reader.close()
 
 
-def read_frames(args, capture, is_live, fps, reader, event_ocr, rounds, health, fast, detector, templates):
+def read_frames(args, capture, is_live, fps, reader, event_ocr, rounds, clock, health, fast, detector, templates):
     started = time.monotonic()
     next_board = 0.0
     frame_number = 0
@@ -609,6 +643,10 @@ def read_frames(args, capture, is_live, fps, reader, event_ocr, rounds, health, 
                         fast.spike_seen = 0
                         print(json.dumps({"time": timestamp, "type": "planted_indicator_cleared",
                                           "source": "round_won"}), flush=True)
+            if clock is not None:
+                result = clock.scan(frame, timestamp)
+                if result is not None:
+                    print(json.dumps(result), flush=True)
             if health is not None:
                 result = health.scan(frame, timestamp)
                 if result is not None:

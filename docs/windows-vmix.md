@@ -102,8 +102,8 @@ curl.exe -N http://127.0.0.1:8765/events
 
 You should receive a reset and roster at connection time. Open Tab to see
 scoreboard snapshots. The observer feed also produces kill, spike, and round-win
-events with Tab closed. Buy/combat switching still depends on clock samples from
-Tab-open snapshots.
+events with Tab closed. The Purdue reader also samples the top-HUD clock with
+Tab closed, so the patched overlay can switch from buy to combat independently.
 
 ## Serve VAL26 to the vMix PC
 
