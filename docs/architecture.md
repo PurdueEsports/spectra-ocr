@@ -72,7 +72,11 @@ frame index divided by the reported FPS. This assumes a constant frame rate for
 recorded timing.
 
 - **Scoreboard.** The Purdue layout finds the board header with a Laplacian
-  template match and passes the measured offset into the crop reader. It
+  template match and passes the measured offset into the crop reader. The
+  match cutoff is 0.25. A VALORANT replay Tab board scored 0.33 and a buy-phase
+  control frame 0.07, both from compressed 1080p screenshots. The credits crop
+  includes the centered ¤ symbol and blanks it before OCR, because Tesseract
+  otherwise reads it as a leading digit, for example ¤ 100 as 2100. It
   schedules at most one OCR job at a time, with `--scoreboard-hz` as an upper
   limit. Once the header is gone, the reader stops publishing scoreboard
   snapshots. The older `broadcast` layout uses fixed geometry without that

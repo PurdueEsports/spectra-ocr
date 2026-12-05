@@ -62,6 +62,36 @@ def read_text(crop, field):
     }
 
 
+def mask_credit_symbol(crop, threshold=130):
+    """Blank the leading credit symbol so OCR can't read it as an extra digit.
+
+    The Purdue board centers "¤ 100" in the credits cell. The symbol is the
+    first glyph group, separated from the digits by a wider gap than the
+    spacing within the symbol or between digits. Leave the crop unchanged
+    unless that group is present, glyph-sized, and followed by digits.
+    """
+    ink = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) >= threshold
+    rows = np.flatnonzero(ink.any(axis=1))
+    columns = ink.sum(axis=0) >= 2
+    edges = np.flatnonzero(np.diff(np.r_[False, columns, False]))
+    runs = list(zip(edges[::2], edges[1::2]))
+    if not rows.size or len(runs) < 2:
+        return crop
+    gap = max(1, round(crop.shape[0] * .1))
+    groups = [list(runs[0])]
+    for left, right in runs[1:]:
+        if left - groups[-1][1] <= gap:
+            groups[-1][1] = right
+        else:
+            groups.append([left, right])
+    first_left, first_right = groups[0]
+    if len(groups) < 2 or first_right - first_left > 1.2 * (rows[-1] - rows[0] + 1):
+        return crop
+    cleaned = crop.copy()
+    cleaned[:, :first_right] = 0
+    return cleaned
+
+
 def template_masks(directory, suffix):
     masks = {}
     for path in sorted(directory.glob(f"*{suffix}.webp")):
@@ -140,7 +170,8 @@ def extract(frame, assets, layout="broadcast", live_reader=None, loaded_template
         columns = {key: (left * REFERENCE[0] / 2560, right * REFERENCE[0] / 2560)
                    for key, (left, right) in {
             "name": (852, 1050), "ultimate": (1122, 1208), "kills": (1253, 1289),
-            "deaths": (1310, 1342), "assists": (1364, 1392), "credits": (1644, 1713),
+            # Credits start left of the digits so the centered ¤ symbol stays whole.
+            "deaths": (1310, 1342), "assists": (1364, 1392), "credits": (1616, 1713),
             "ping": (1750, 1784),
         }.items()}
         top_side = "defense"
@@ -163,9 +194,12 @@ def extract(frame, assets, layout="broadcast", live_reader=None, loaded_template
         hud.pop("observed_health", None)
     jobs.update(hud)
 
+    def prepared(image, field):
+        return mask_credit_symbol(image) if layout == "purdue" and field == "credits" else image
+
     def run(job):
         field, box = job
-        return read_text(crop(box), field)
+        return read_text(prepared(crop(box), field), field)
 
     if live_reader is None:
         with ThreadPoolExecutor(max_workers=6) as pool:
@@ -177,7 +211,7 @@ def extract(frame, assets, layout="broadcast", live_reader=None, loaded_template
         text = {}
         for key, (field, box) in jobs.items():
             select_crop = board_crop if isinstance(key, tuple) or key in board_fields else crop
-            text[key] = live_reader.read(key, select_crop(box), field)
+            text[key] = live_reader.read(key, prepared(select_crop(box), field), field)
 
     weapons, shields, outcomes = loaded_templates or (
         template_masks(assets / "weapons", "Killfeed"),
