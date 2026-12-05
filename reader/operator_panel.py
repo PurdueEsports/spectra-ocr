@@ -1,7 +1,7 @@
 """Loopback-only Spectra OCR operator console."""
 import argparse
 from collections import Counter, deque
-from datetime import datetime
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -9,14 +9,17 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-from threading import Lock, Thread
+from tempfile import TemporaryDirectory
+from threading import Event, Lock, Thread
 import time
 from urllib.parse import urlsplit
+from uuid import UUID
 
 import cv2
 import numpy as np
 
 from agent_select import DEFAULT_LAYOUT, PortraitMatcher, inspect_frame, load_layout, update_roster
+import postgame_graphic as graphics
 from reader_relay import load_roster
 from windows_capture import DesktopCapture, dxcam_module
 
@@ -36,11 +39,88 @@ DEFAULTS = {
     "fps": 60,
     "relay_port": 8765,
     "video": "",
+    "postgame_enabled": False,
+    "postgame_riot_id": "",
+    "postgame_region": "na",
+    "postgame_group_code": "",
 }
 
 
 def project_path(path):
     return REPO / Path(path).expanduser()
+
+
+class PostgameJob:
+    def __init__(self, roster, config):
+        self.roster = roster
+        self.region = config["postgame_region"]
+        self.lookup = config["postgame_riot_id"]
+        self.group_code = config["postgame_group_code"]
+        self.started_at = datetime.now(timezone.utc)
+        self.ready = Event()
+        self.final = None
+        self.status = {"message": "Checking match history…"}
+        Thread(target=self.run, daemon=True).start()
+
+    def finish(self, map_name, score):
+        if self.ready.is_set():
+            return False
+        self.final = (map_name, score)
+        self.ready.set()
+        return True
+
+    def cancel_if_unfinished(self):
+        self.ready.set()
+
+    def run(self):
+        try:
+            key = graphics.api_key()
+            history = graphics.history_path(self.roster, self.region, self.lookup)
+            seen = graphics.recent_match_ids(history, key)
+            self.status = {"message": "Waiting for a final score."}
+            self.ready.wait()
+            if self.final is None:
+                self.status = {"message": "Reader stopped before a final score."}
+                return
+            map_name, score = self.final
+            if not map_name:
+                raise ValueError("Select the map in Current map before it finishes.")
+            self.status = {"message": f"Waiting for {map_name} match stats…"}
+            match = graphics.wait_for_stats(history, key, self.roster, map_name, score, self.started_at, seen)
+            self.status = {"message": f"Rendering {map_name}…"}
+            name = self.render(match)
+            self.status = {"message": f"{map_name} graphic ready.", "url": f"/postgame/{name}"}
+        except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as error:
+            self.status = {"message": str(error), "error": True}
+
+    def render(self, match):
+        graphics.OUTPUT.mkdir(parents=True, exist_ok=True)
+        env = dict(os.environ, PYTHONUTF8="1")
+        dependencies = REPO / "work/postgame-deps"
+        if dependencies.is_dir():
+            paths = [str(dependencies)]
+            if env.get("PYTHONPATH"):
+                paths.append(env["PYTHONPATH"])
+            env["PYTHONPATH"] = os.pathsep.join(paths)
+        with TemporaryDirectory(dir=graphics.OUTPUT) as folder:
+            roster_path = Path(folder) / "roster.json"
+            match_path = Path(folder) / "match.json"
+            roster_path.write_text(json.dumps(self.roster, ensure_ascii=False), encoding="utf-8")
+            match_path.write_text(json.dumps(match, ensure_ascii=False), encoding="utf-8")
+            command = [
+                sys.executable, "-B", str(REPO / "reader/postgame_graphic.py"),
+                "--roster", str(roster_path), "--match-json", str(match_path),
+                "--output-dir", str(graphics.OUTPUT),
+            ]
+            if self.group_code:
+                command.extend(["--spectra-group", self.group_code])
+            result = subprocess.run(
+                command,
+                env=env, capture_output=True, text=True, encoding="utf-8", timeout=60,
+            )
+        if result.returncode:
+            raise ValueError(result.stderr.strip() or "The post-game renderer exited with an error.")
+        return f"{UUID(match['metadata']['match_id'])}.png"
 
 
 class ReaderSession:
@@ -56,6 +136,9 @@ class ReaderSession:
         self.board_visible = self.last_score = None
         self.roster = None
         self.stopped_by_operator = False
+        self.current_map = None
+        self.postgame = None
+        self.latest_postgame = None
 
     def running(self):
         return self.reader is not None and self.reader.poll() is None
@@ -134,8 +217,10 @@ class ReaderSession:
         except OSError:
             self.stop(operator_requested=False)
             raise
+        self.postgame = (PostgameJob(roster["roster"], config)
+                         if config["postgame_enabled"] and not config["video"] else None)
         Thread(target=self.collect_logs, args=("reader", self.reader), daemon=True).start()
-        Thread(target=self.forward, args=(self.reader, self.relay), daemon=True).start()
+        Thread(target=self.forward, args=(self.reader, self.relay, self.postgame), daemon=True).start()
 
     def collect_logs(self, label, process):
         with process.stderr as incoming:
@@ -144,9 +229,11 @@ class ReaderSession:
                     self.logs.append(f"{label} | {line.decode(errors='replace').strip()}")
 
     def send_current_map(self, name):
+        with self.lock:
+            self.current_map = name
         return self.send({"type": "current_map", "map": name})
 
-    def forward(self, reader, relay):
+    def forward(self, reader, relay, postgame):
         with reader.stdout as incoming:
             try:
                 for line in incoming:
@@ -167,6 +254,9 @@ class ReaderSession:
                             self.board_visible = event["visible"]
                         if kind == "round_won":
                             self.last_score = event["score"]
+                            if postgame and (score := graphics.final_score(event)):
+                                if postgame.finish(self.current_map, score):
+                                    self.latest_postgame = postgame
                         if kind == "scoreboard" and self.last_score is None:
                             hud = event["data"]["hud"]
                             score = [hud.get(f"hud_{side}_score", {}).get("value") for side in ("left", "right")]
@@ -179,6 +269,8 @@ class ReaderSession:
                 if reader.poll() is None:
                     reader.terminate()
             finally:
+                if postgame:
+                    postgame.cancel_if_unfinished()
                 # The relay stays up for the next session. Clear this
                 # session's gameplay state the way a relay EOF would.
                 if self.relay is relay:
@@ -212,6 +304,7 @@ class ReaderSession:
         with self.lock:
             reader_code = self.reader.poll() if self.reader else None
             relay_code = self.relay.poll() if self.relay else None
+            job = self.postgame or self.latest_postgame
             return {
                 "running": self.running(),
                 "relay_running": self.relay_running(),
@@ -225,6 +318,8 @@ class ReaderSession:
                 "score": self.last_score,
                 "events": list(self.events),
                 "logs": list(self.logs),
+                "postgame": job.status if job else None,
+                "postgame_url": self.latest_postgame.status.get("url") if self.latest_postgame else None,
             }
 
 
@@ -279,6 +374,13 @@ class Operator:
             raise ValueError("Set a valid TCP port and a capture rate between 1 and 240 FPS")
         if min(data["adapter"], data["display"]) < 0:
             raise ValueError("Adapter and display indexes must be nonnegative")
+        if data["postgame_region"] not in graphics.REGIONS:
+            raise ValueError("Choose a valid post-game match region")
+        lookup = data["postgame_riot_id"].strip()
+        if lookup:
+            graphics.riot_id(f"Player{lookup}" if lookup.startswith("#") else lookup)
+        data["postgame_riot_id"] = lookup
+        data["postgame_group_code"] = data["postgame_group_code"].strip()
         previous_roster = self.config["roster"]
         self.config = {key: data.get(key, default) for key, default in DEFAULTS.items()}
         if previous_roster != self.config["roster"]:
@@ -314,6 +416,16 @@ class Operator:
             return f"{sum(len(team['players']) for team in roster['teams'])} players, 5 per side"
 
         check("Roster", roster_players)
+        if self.config["postgame_enabled"]:
+            def postgame_setup():
+                graphics.api_key()
+                roster = load_roster(project_path(self.config["roster"]))["roster"]
+                graphics.history_path(roster, self.config["postgame_region"], self.config["postgame_riot_id"])
+                if not (graphics.GENERATOR / "main.py").is_file():
+                    raise ValueError(f"Cannot find the generator checkout at {graphics.GENERATOR}")
+                return "Match lookup configured"
+
+            check("Post-game graphics", postgame_setup)
         check("Agent assets", lambda: require_path("assets", True))
         check("Spike template", lambda: require_path("spike_template"))
         check("Agent-select layout", lambda: require_path("layout"))
@@ -419,6 +531,18 @@ def make_handler(panel):
                 return
             if path == "/api/current-map":
                 self.json_response(panel.map_status())
+                return
+            if path.startswith("/postgame/") and path.endswith(".png"):
+                try:
+                    match_id = UUID(path.removeprefix("/postgame/").removesuffix(".png"))
+                except ValueError:
+                    self.send_error(404)
+                    return
+                graphic = graphics.OUTPUT / f"{match_id}.png"
+                if graphic.is_file():
+                    self.content(graphic.read_bytes(), "image/png")
+                else:
+                    self.send_error(404)
                 return
             static = {
                 "/": (UI / "index.html", "text/html; charset=utf-8"),

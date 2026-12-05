@@ -66,7 +66,9 @@
       <section class="card">
         <h2>Diagnostics</h2>
         <dl><div><dt>Active roster</dt><dd id="active-roster">—</dd></div>
-          <div><dt>Relay</dt><dd id="relay">—</dd></div></dl>
+          <div><dt>Relay</dt><dd id="relay">—</dd></div>
+          <div><dt>Post-game graphic</dt><dd><span id="postgame-status">—</span>
+            <a id="postgame-link" download hidden>Download PNG</a></dd></div></dl>
         <h3>Recent events</h3>
         <pre id="events">Waiting for events.</pre>
         <details><summary>Reader and relay logs</summary><pre id="logs">No logs yet.</pre></details>
@@ -88,6 +90,22 @@
             <label>Relay port<input type="number" name="relay_port" min="1" max="65535" required></label>
           </div>
           <label>Replay video <span class="secondary">(optional)</span><input name="video" placeholder="Blank uses the Windows desktop"></label>
+          <label><input type="checkbox" name="postgame_enabled"> Generate a graphic after each live map</label>
+          <label>Post-game Riot tag <span class="secondary">(optional)</span>
+            <input name="postgame_riot_id" placeholder="#0000 or Name#Tag">
+            <span class="secondary">If the roster has no tagged player, enter the first player's tag or a full Riot ID.</span>
+          </label>
+          <label>Post-game region
+            <select name="postgame_region">
+              <option value="na">NA</option><option value="eu">EU</option>
+              <option value="latam">LATAM</option><option value="br">BR</option>
+              <option value="ap">AP</option><option value="kr">KR</option>
+            </select>
+          </label>
+          <label>Spectra group code <span class="secondary">(optional)</span>
+            <input name="postgame_group_code" placeholder="Group code from the overlay URL">
+            <span class="secondary">Use the team names that Spectra sends for this group.</span>
+          </label>
           <button type="submit" id="save-settings">Save settings</button>
         </form>
       </details>

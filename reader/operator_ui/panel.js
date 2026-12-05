@@ -53,7 +53,9 @@ function perform(action, description) {
 
 function renderConfig(config) {
   for (const [key, value] of Object.entries(config)) {
-    configForm.elements.namedItem(key).value = value;
+    const field = configForm.elements.namedItem(key);
+    if (field.type === "checkbox") field.checked = value;
+    else field.value = value;
   }
   savedPort = config.relay_port;
 }
@@ -87,6 +89,12 @@ function renderStatus(status) {
   }
   element("active-roster").textContent = status.roster ?? "—";
   element("relay").textContent = `127.0.0.1:${savedPort}/events`;
+  const graphic = element("postgame-status");
+  graphic.textContent = status.postgame?.message ?? "—";
+  graphic.classList.toggle("error", Boolean(status.postgame?.error));
+  const graphicLink = element("postgame-link");
+  graphicLink.hidden = !status.postgame_url;
+  if (status.postgame_url) graphicLink.href = status.postgame_url;
   element("events").textContent = status.events.map(event => {
     const detail = event.score?.join("–") ?? event.victim ??
       (event.visible === undefined ? "" : event.visible ? "open" : "closed");
@@ -201,6 +209,7 @@ element("review").addEventListener("submit", perform(async () => {
 configForm.addEventListener("submit", perform(async () => {
   const config = Object.fromEntries(new FormData(configForm));
   for (const key of ["adapter", "display", "fps", "relay_port"]) config[key] = Number(config[key]);
+  config.postgame_enabled = configForm.elements.namedItem("postgame_enabled").checked;
   renderConfig(await request("/api/config", config));
   await loadCurrentMap();
   clearReview();

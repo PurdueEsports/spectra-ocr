@@ -144,6 +144,58 @@ Set the browser input to the production canvas size, for example 1920×1080, and
 place it over the gameplay input using vMix's overlay controls. The canvas size
 can differ from the game display's capture size.
 
+## Post-game stat graphics
+
+The operator panel can generate a PNG automatically after each live map. It
+uses the local [val-image-generator](https://github.com/ranamerp/val-image-generator)
+checkout's renderer, artwork, and `colors.json`. If needed, install its rendering
+dependencies into an ignored directory from the Spectra OCR root:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install --target work/postgame-deps Pillow requests
+```
+
+Use the active map's roster. A player whose roster name omits the tag can
+include an optional `"riotId": "Name#Tag"`. One tagged player is sufficient
+for the API lookup. All ten accounts must still match the roster by name,
+alias, or Riot ID. Optionally set each team's `name` in the roster for the
+graphic. Otherwise the generator uses `team_a` for the starting attackers and
+`team_b` for the starting defenders from `colors.json`.
+
+The panel uses the API key from the generator's local `main.py`. You can
+override it with `HENRIK_API_KEY` in the environment that starts the panel.
+
+```powershell
+.\.venv\Scripts\python.exe reader/operator_panel.py
+```
+
+In **Reader settings**, enable **Generate a graphic after each live map** and
+save. If the roster has no tagged player, enter the first player's tag
+(for example, `#0000`) in **Post-game Riot tag**. A full `Name#Tag` selects
+a specific lookup player. Set **Spectra group code** to the group in the
+match overlay URL to pull both team names when the graphic renders.
+Choose
+the map in **Current map** and click **Apply map**, then start the reader.
+The graphic uses the roster loaded at reader start and the selected map when
+the final score arrives. A background job waits up to five minutes for a new
+custom match with matching players and score. It saves one PNG per match ID in
+`captures/postgame/` and shows a download link in **Diagnostics**. The job
+continues if you stop the reader between maps. Keep the operator panel open
+until it finishes. Replay sessions skip automatic generation.
+
+For a manual render, set `PYTHONPATH` to the resolved `work/postgame-deps`
+directory and run `reader/postgame_graphic.py` with `--match-id UUID` or
+`--match-json PATH` (a saved HenrikDev v4 response). Use `--roster` to point
+the command to the roster used in that map.
+
+To edit a rendered player name, add `"graphicName": "Preferred spelling"`
+to that player in the roster. The graphic still matches the player's
+original name, aliases, or Riot ID. Windows renders Hangul player names
+using Malgun Gothic when it is available. To redraw an existing graphic,
+add `--replace`.
+Use `--spectra-group GROUP` to get the team names in HUD order from the
+configured Spectra match server for a manual render.
+
 ## Rehearsal checks
 
 - From the vMix PC, load the overlay and its `/events` stream. Verify the
