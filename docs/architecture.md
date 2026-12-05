@@ -95,7 +95,11 @@ recorded timing.
   the reading. Neither is a calibrated probability.
 - **Fast events.** Spike and kill-feed detection run independently of Tab and
   of the scoreboard worker. The spike detector confirms two consecutive
-  matches. In Purdue mode, the kill feed tracks a row across slots and waits
+  matches. Its red mask requires r - g above 70 and r - b above 60. The icon
+  measures above 130, while warm backgrounds such as Summit's tan walls reach
+  44 and 72 and flooded the earlier 30/25 mask. Three plant screenshots score
+  0.81 to 0.88 against the 0.60 cutoff, and HUD and lobby controls stay at or
+  below 0.29. In Purdue mode, the kill feed tracks a row across slots and waits
   for four matching frames before emitting a candidate. Its weapon templates
   are mirrored relative to the scoreboard. `--kill-names` attempts victim OCR
   on the event crop. For these checks without scheduling scoreboard OCR, use
@@ -105,7 +109,12 @@ recorded timing.
   unflagged samples establish a score. A single-point increase emits
   `round_won`. Larger jumps or resets reacquire a baseline without generating
   a winner. The score detector identifies a win before the result banner
-  finishes animating.
+  finishes animating. Tesseract misses the thin score strokes, notably a lone
+  0 and 11, at any threshold, so score digits are scaled 3x, thresholded at
+  205, and thickened with a 5x5 dilation before single-line OCR. That read all
+  14 scores on seven 1080p HUD screenshots, against 9 before, and non-HUD
+  screenshots produced only flagged reads. Missed wins also stall the
+  frontend's buy-phase switch, which waits for a confirmed win.
 - **Health bars.** `--health-bars` samples each slot around 10 times per second
   and confirms a changed value across consecutive samples. It returns fill
   fractions in 10% steps. Missing or unreadable fill is `null` and supplies no
@@ -161,7 +170,11 @@ map list, logos, and series score still come from the production feed.
   existing Spectra players, but needs the ordered roster to attach health to
   HUD slots. No automatic Riot roster lookup is implemented.
 - **Player cards.** The adapter retains prior values when new OCR cells are
-  missing. It rejects impossible ult values and decreasing cumulative K/D/A.
+  missing. It rejects impossible ult values. Kills, deaths, and assists skip
+  reads the reader flagged for review, and an increase can't exceed five per
+  round since the stored value. A lower total is accepted only after three
+  agreeing snapshots. Before that rule, one misread (17 read as 47) froze a
+  player's kills for the rest of the map.
   Net buy spend is measured from the first readable credit balance in that
   buy phase. Purchases before that read can't be recovered. Weapon and ult
   values become stale when Tab stays closed.
@@ -180,10 +193,15 @@ map list, logos, and series score still come from the production feed.
   divider. A history icon is a few pixels wide, and compression makes the
   kills icon resemble detonated. The Purdue matcher blurs the icon mask
   slightly and only compares reasons possible for the row's side in that
-  round, which leaves kills against one alternative at a 0.02 margin. On a
+  round, which leaves kills against one alternative at a 0.02 margin. The
+  board is translucent, so the Purdue red-icon mask requires r - g above 50
+  and r - b above 40. Summit's tan walls (r - g up to 44) filled the looser
+  mask and blanked every attacker win. On a
   WebP second-half screenshot it resolved 15 of 16 rounds correctly and left
   one unresolved. Any unresolved round makes the frontend drop that snapshot's
   history, so it depends on a later Tab frame resolving every round. The
+  overlay colours every past round by each team's current side, as the
+  in-game board does, so the whole graph flips at halftime. The
   default round-win
   display is generic. Overtime, automatic map reset, and automatic series
   advancement are still unverified or unimplemented.

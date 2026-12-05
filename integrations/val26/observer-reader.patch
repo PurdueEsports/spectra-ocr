@@ -217,10 +217,10 @@ index a02836e..1c37c48 100644
    private jsonToMap(json: string): Map<string, string> {
 diff --git a/src/app/services/observer-reader.ts b/src/app/services/observer-reader.ts
 new file mode 100644
-index 0000000..721384b
+index 0000000..e677e61
 --- /dev/null
 +++ b/src/app/services/observer-reader.ts
-@@ -0,0 +1,434 @@
+@@ -0,0 +1,478 @@
 +import type { IMatchData, IPlayerData, IRoundReason } from "./Types";
 +
 +type Side = "attack" | "defense";
@@ -324,6 +324,10 @@ index 0000000..721384b
 +  private lastRoundWinTime?: number;
 +  private lastBoardTime?: number;
 +  private buyCredits = new Map<number, number>();
++  // Completed rounds when each player's K/D/A value last changed.
++  private statRounds = new Map<string, number>();
++  // A lower K/D/A value repeated across snapshots replaces a stuck misread.
++  private lowerStats = new Map<string, { value: number; count: number }>();
 +
 +  reset() {
 +    this.roster = undefined;
@@ -343,6 +347,31 @@ index 0000000..721384b
 +    this.lastRoundWinTime = undefined;
 +    this.lastBoardTime = undefined;
 +    this.buyCredits.clear();
++    this.statRounds.clear();
++    this.lowerStats.clear();
++  }
++
++  /** Whether an OCR'd cumulative K/D/A value should replace the stored one. */
++  private acceptStat(id: number, key: string, cell: Field, previous: unknown, rounds: number) {
++    const value = numeric(cell.value);
++    if (value === undefined || cell.review) return false;
++    const label = `${id}:${key}`;
++    const before = numeric(previous);
++    if (before !== undefined && value < before) {
++      // Totals only rise during a map, but a misread such as 17 as 47 would
++      // otherwise stick. Accept a lower value after three agreeing snapshots.
++      const pending = this.lowerStats.get(label);
++      const count = pending?.value === value ? pending.count + 1 : 1;
++      this.lowerStats.set(label, { value, count });
++      if (count < 3) return false;
++    } else {
++      // At most five per round since the stored value, counting the current round.
++      const since = before === undefined ? rounds : rounds - (this.statRounds.get(label) ?? rounds);
++      if (value - (before ?? 0) > 5 * (since + 1)) return false;
++    }
++    this.lowerStats.delete(label);
++    if (value !== before) this.statRounds.set(label, rounds);
++    return true;
 +  }
 +
 +  private identities(base: IMatchData) {
@@ -399,6 +428,12 @@ index 0000000..721384b
 +            ? data.hud["observed_player"].value
 +            : "";
 +        const evidence = new Set<number>();
++        const boardLeft = numeric(data.hud["hud_left_score"]?.value);
++        const boardRight = numeric(data.hud["hud_right_score"]?.value);
++        const rounds =
++          boardLeft !== undefined && boardRight !== undefined
++            ? boardLeft + boardRight
++            : (this.completedRound ?? 0);
 +        for (const row of data.players) {
 +          const found = this.find(field(row, "name"), base);
 +          if (!found) continue;
@@ -416,11 +451,15 @@ index 0000000..721384b
 +          ]) {
 +            const value = field(row, key);
 +            if (value === undefined) continue;
-+            // Scoreboard totals are cumulative during a map.
 +            if (
-+              previous &&
 +              (key === "kills" || key === "deaths" || key === "assists") &&
-+              (numeric(value) ?? -1) < (numeric(field(previous, key)) ?? 0)
++              !this.acceptStat(
++                found.player.id,
++                key,
++                row[key] as Field,
++                previous && field(previous, key),
++                rounds,
++              )
 +            )
 +              continue;
 +            if (key === "credits" && (numeric(value) ?? Infinity) > 9000) continue;
@@ -585,7 +624,12 @@ index 0000000..721384b
 +      ...team,
 +      isAttacking: attackIndex >= 0 ? index === attackIndex : team.isAttacking,
 +      roundsWon: this.score?.[index] ?? team.roundsWon,
-+      roundRecord: this.history?.[index] ?? team.roundRecord,
++      // Match the in-game board, which colours every past round by the team's
++      // current side, so the whole graph flips at halftime.
++      roundRecord:
++        this.history?.[index]?.map((record) =>
++          attackIndex >= 0 ? { ...record, wasAttack: index === attackIndex } : record,
++        ) ?? team.roundRecord,
 +      players: identities[index].map((entry, slot) => {
 +        const source = team.players.find((p) => p.playerId === entry.id) ?? newPlayer(entry);
 +        const row = this.rows.get(entry.id);
