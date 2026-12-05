@@ -62,8 +62,11 @@ class PersistentOCR:
             self.handle = None
 
     @staticmethod
-    def prepare(gray, threshold):
-        image = np.where(gray >= threshold, 0, 255).astype(np.uint8)
+    def prepare(gray, threshold, thicken=0):
+        ink = (gray >= threshold).astype(np.uint8)
+        if thicken:
+            ink = cv2.dilate(ink, np.ones((thicken, thicken), np.uint8))
+        image = np.where(ink, 0, 255).astype(np.uint8)
         return cv2.copyMakeBorder(image, 12, 12, 12, 12, cv2.BORDER_CONSTANT, value=255)
 
     def recognize(self, image, field, mode=7):
@@ -101,22 +104,32 @@ class PersistentOCR:
 
     def read(self, key, crop, field):
         gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
-        gray = cv2.resize(gray, None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC)
-        primary = self.prepare(gray, 220 if field in ("clock", "hud_score") else 145)
+        if field == "hud_score":
+            # Tesseract misses the thin top-HUD score strokes, notably a lone
+            # 0 and 11, at any threshold. Thickened 3x glyphs read reliably in
+            # single-line mode, and 205 sits below the dimmest glyphs measured.
+            gray = cv2.resize(gray, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
+            primary = self.prepare(gray, 205, thicken=5)
+            secondary = self.prepare(gray, 220, thicken=5)
+            fallback = self.prepare(gray, 190, thicken=5)
+            modes = (7, 7, 7)
+        else:
+            gray = cv2.resize(gray, None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC)
+            primary = self.prepare(gray, 220 if field == "clock" else 145)
+            secondary = self.prepare(gray, 150 if field == "clock" else 130)
+            fallback = self.prepare(gray, 235 if field == "clock" else 165)
+            modes = (7, 7, 8)
         # Include a second threshold in the cache key so dim glyph changes
         # that are absent from the primary mask still invalidate the cache.
-        secondary = self.prepare(gray, {"clock": 150, "hud_score": 205}.get(field, 130))
         fingerprint = (primary.shape, primary.tobytes(), secondary.tobytes())
         cached = self.cache.get(key)
         if cached is not None and cached[0] == fingerprint:
             self.cache_hits += 1
             return cached[1]
-        value, confidence = self.recognize(primary, field, 8 if field == "hud_score" else 7)
+        value, confidence = self.recognize(primary, field, modes[0])
         readings = [value] if value else []
         if not value or confidence < 80:
-            fallback_threshold = 190 if field == "hud_score" else 235 if field == "clock" else 165
-            for image, mode in ((secondary, 8 if field == "hud_score" else 7),
-                                (self.prepare(gray, fallback_threshold), 8)):
+            for image, mode in ((secondary, modes[1]), (fallback, modes[2])):
                 candidate, _ = self.recognize(image, field, mode)
                 if candidate:
                     readings.append(candidate)
@@ -155,7 +168,10 @@ class FastEvents:
     @staticmethod
     def red(image):
         b, g, r = cv2.split(image.astype(np.int16))
-        return (r - g > 30) & (r - b > 25) & (r > 105)
+        # The planted icon is saturated red (r - g above 130). Warm walls such
+        # as Summit's tan plaster reach r - g 44 and r - b 72, and the earlier
+        # 30/25 cutoffs flooded the timer crop on those backgrounds.
+        return (r - g > 70) & (r - b > 60) & (r > 105)
 
     @staticmethod
     def feed_rows(frame):
