@@ -103,7 +103,14 @@ class PersistentOCR:
                 "review": True, "hud_candidate": hud["value"], "board_candidate": board["value"]}
 
     def read(self, key, crop, field):
-        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        if key == "kill_victim":
+            # Victim names are white on a red or teal banner. Teal converts
+            # to gray ~154, above the 145 name threshold, so the whole banner
+            # read as ink and defender deaths never resolved. The darkest
+            # channel keeps white text near 255 and either banner below ~100.
+            gray = crop.min(axis=2)
+        else:
+            gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
         if field == "hud_score":
             # Tesseract misses the thin top-HUD score strokes, notably a lone
             # 0 and 11, at any threshold. Thickened 3x glyphs read reliably in

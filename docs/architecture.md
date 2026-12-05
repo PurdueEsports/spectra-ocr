@@ -107,8 +107,10 @@ recorded timing.
   two-minute replay recording it caught 7 of 14 kills, and the range catches
   all 14. Its weapon templates
   are mirrored relative to the scoreboard. `--kill-names` attempts victim OCR
-  on the event crop. For these checks without scheduling scoreboard OCR, use
-  `--events-only`. The round-win and victim-name flags still use Tesseract.
+  on the event crop, using each pixel's darkest channel rather than gray. A
+  teal banner converts to gray ~154, above the 145 name threshold, so teal
+  victims (one side's deaths) read as "|" and never greyed out. For these
+  checks without scheduling scoreboard OCR, use `--events-only`. The round-win and victim-name flags still use Tesseract.
 - **Round wins.** With `--round-wins`, a dedicated OCR engine samples the two
   top-HUD score digits on an interval of roughly 50 ms. Three matching,
   unflagged samples establish a score. A single-point increase emits
