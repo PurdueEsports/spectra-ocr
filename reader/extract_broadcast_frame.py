@@ -271,7 +271,12 @@ def extract(frame, assets, layout="broadcast", live_reader=None, loaded_template
             candidates = {}
             for side, y in history_y:
                 b, g, r = cv2.split(board_crop((x - 7, y - 7, x + 8, y + 7)).astype(np.int16))
-                if side == "attack_row":
+                if side == "attack_row" and layout == "purdue":
+                    # The Tab board is translucent. Warm scenery such as
+                    # Summit's tan walls (r - g up to 44) filled the looser
+                    # mask, while red icons measure r - g 66+, r - b 77+.
+                    mask = (r - g > 50) & (r - b > 40) & (r > 100)
+                elif side == "attack_row":
                     mask = (r - g > 19) & (r - b > 7) & (r > 100)
                 else:
                     mask = (g - r > 17) & (b - r > 10) & (g > 90)
