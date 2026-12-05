@@ -28,16 +28,21 @@ def load_roster(path):
 
 
 class LiveFeed:
-    def __init__(self):
+    def __init__(self, roster=None):
         self.mutex = threading.Lock()
         self.subscribers = set()
         self.latest = {}
         self.sequence = 0
+        # A roster message on stdin replaces the startup roster, so a relay
+        # that outlives one reader session can serve the next match's roster.
+        self.roster = roster
 
     def publish(self, event):
         with self.mutex:
             self.sequence += 1
             kind = event.get("type")
+            if kind == "roster":
+                self.roster = event
             if kind in ("scoreboard", "approximate_health", "round_won", "current_map"):
                 self.latest[kind] = self.sequence, event
             elif kind in ("spike_planted", "planted_indicator_cleared"):
@@ -62,6 +67,8 @@ class LiveFeed:
     def subscribe(self):
         subscriber = queue.Queue(maxsize=128)
         with self.mutex:
+            # The handler follows each reset with the current roster.
+            subscriber.put_nowait({"type": "reader_reset"})
             for _, event in sorted(self.latest.values()):
                 subscriber.put_nowait(event)
             self.subscribers.add(subscriber)
@@ -106,7 +113,7 @@ def main():
                 parser.error("No events found for this replay selection")
     except (ValueError, OSError, KeyError, TypeError) as error:
         parser.error(str(error))
-    feed = LiveFeed()
+    feed = LiveFeed(roster)
 
     class Handler(BaseHTTPRequestHandler):
         def write_event(self, event):
@@ -125,10 +132,10 @@ def main():
             self.end_headers()
             subscriber = feed.subscribe() if replay is None else None
             try:
-                self.write_event({"type": "reader_reset"})
-                if roster:
-                    self.write_event(roster)
                 if replay is not None:
+                    self.write_event({"type": "reader_reset"})
+                    if roster:
+                        self.write_event(roster)
                     start = time.monotonic()
                     for event in replay:
                         time.sleep(max(0, start + event["time"] / args.speed - time.monotonic()))
@@ -149,8 +156,8 @@ def main():
                         self.wfile.flush()
                     else:
                         self.write_event(event)
-                        if roster and event.get("type") == "reader_reset":
-                            self.write_event(roster)
+                        if event.get("type") == "reader_reset" and feed.roster:
+                            self.write_event(feed.roster)
             except (BrokenPipeError, ConnectionResetError):
                 pass
             finally:

@@ -147,8 +147,11 @@ data feed, which supplies series configuration, team graphics, and operator
 settings. The existing map-ban subscription remains in use. Reader telemetry
 then fills the current map's gameplay fields.
 
-The operator panel can override the current map on the relay stream. The relay
-replays the latest selection to new subscribers. VAL26 applies it to the match's
+The operator panel can override the current map on the relay stream. The panel
+keeps its relay running between reader sessions, so a selection applies while no
+reader runs. The relay replays the latest selection to new subscribers and keeps
+it across reader resets. A `roster` message on the relay's stdin replaces the
+roster it sends after each reset. VAL26 applies it to the match's
 `map` field, so the current slot and agent-select art can use it. The series
 map list, logos, and series score still come from the production feed.
 
