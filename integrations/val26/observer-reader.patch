@@ -217,10 +217,10 @@ index a02836e..1c37c48 100644
    private jsonToMap(json: string): Map<string, string> {
 diff --git a/src/app/services/observer-reader.ts b/src/app/services/observer-reader.ts
 new file mode 100644
-index 0000000..e677e61
+index 0000000..435743e
 --- /dev/null
 +++ b/src/app/services/observer-reader.ts
-@@ -0,0 +1,478 @@
+@@ -0,0 +1,536 @@
 +import type { IMatchData, IPlayerData, IRoundReason } from "./Types";
 +
 +type Side = "attack" | "defense";
@@ -267,6 +267,34 @@ index 0000000..e677e61
 +);
 +
 +const canonical = (value: string) => value.normalize("NFKC").trim().toLowerCase();
++// Letters and digits only, so separators and OCR marks don't affect a comparison.
++const compact = (value: string) => canonical(value).replace(/[^\p{L}\p{N}]/gu, "");
++
++function editDistance(a: string, b: string) {
++  let row = Array.from({ length: b.length + 1 }, (_, i) => i);
++  for (let i = 1; i <= a.length; i++) {
++    const next = [i];
++    for (let j = 1; j <= b.length; j++)
++      next[j] = Math.min(row[j] + 1, next[j - 1] + 1, row[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
++    row = next;
++  }
++  return row[b.length];
++}
++
++/** Team index attacking in a round, given the team that attacked round 1. */
++function attackingTeamIn(round: number, initialAttack: number, half: number) {
++  if (round <= half) return initialAttack;
++  if (round <= half * 2) return 1 - initialAttack;
++  // Overtime swaps sides every round, starting from the first-half sides.
++  return (round - half * 2) % 2 === 1 ? initialAttack : 1 - initialAttack;
++}
++
++/** Whether OCR'd kill-feed text plausibly names a roster label. */
++function victimMatches(label: string, text: string) {
++  if (label.length < 4) return label === text;
++  // Guild tags and trailing marks surround the name; long names allow two misreads.
++  return text.includes(label) || (label.length >= 6 && editDistance(label, text) <= 2);
++}
 +const field = (row: Row, key: string) => {
 +  const cell = row[key];
 +  return typeof cell === "object" && cell && cell.value !== null ? cell.value : undefined;
@@ -402,6 +430,29 @@ index 0000000..e677e61
 +    return matches.length === 1 ? matches[0] : undefined;
 +  }
 +
++  /**
++   * Kill-feed OCR rarely reads a name exactly: it adds trailing marks
++   * ("duck *;", "Hammey —"), spaces guild tags unevenly, and misreads letters.
++   * Fall back to one unique roster player whose name or alias the text contains
++   * or nearly equals.
++   */
++  private findVictim(name: unknown, base: IMatchData) {
++    const exact = this.find(name, base);
++    if (exact || typeof name !== "string") return exact;
++    const text = compact(name);
++    if (text.length < 3) return undefined;
++    const matches = this.identities(base).flatMap((team, index) =>
++      team
++        .filter((p) =>
++          [p.name, ...(p.aliases ?? [])].some(
++            (alias) => typeof alias === "string" && victimMatches(compact(alias), text),
++          ),
++        )
++        .map((player) => ({ player, index })),
++    );
++    return matches.length === 1 ? matches[0] : undefined;
++  }
++
 +  receive(event: ReaderEvent, base: IMatchData): boolean {
 +    switch (event.type) {
 +      case "reader_reset":
@@ -472,7 +523,10 @@ index 0000000..e677e61
 +          this.rows.set(found.player.id, updated);
 +          evidence.add(row.side === "attack" ? found.index : 1 - found.index);
 +        }
-+        if (evidence.size === 1) this.attackIndex = [...evidence][0];
++        // Sides this snapshot's rows report. History rows are labelled from the
++        // same board, so they must be mapped with these sides, not stale ones.
++        const snapshotAttack = evidence.size === 1 ? [...evidence][0] : undefined;
++        if (snapshotAttack !== undefined) this.attackIndex = snapshotAttack;
 +        const left = numeric(data.hud["hud_left_score"]?.value);
 +        const right = numeric(data.hud["hud_right_score"]?.value);
 +        if (!this.score && left !== undefined && right !== undefined) this.score = [left, right];
@@ -480,13 +534,13 @@ index 0000000..e677e61
 +        const defender = numeric(data.hud["defender_score"]?.value);
 +        if (
 +          !this.score &&
-+          this.attackIndex !== undefined &&
++          snapshotAttack !== undefined &&
 +          attacker !== undefined &&
 +          defender !== undefined
 +        ) {
-+          this.score = this.attackIndex === 0 ? [attacker, defender] : [defender, attacker];
++          this.score = snapshotAttack === 0 ? [attacker, defender] : [defender, attacker];
 +        }
-+        this.acceptHistory(data.round_history_candidates, base);
++        this.acceptHistory(data.round_history_candidates, base, snapshotAttack);
 +        const clock = data.hud["clock"]?.value;
 +        const parts = typeof clock === "string" ? /^(\d+):([0-5]\d)$/.exec(clock) : null;
 +        if (parts && !this.spike) {
@@ -547,7 +601,7 @@ index 0000000..e677e61
 +        this.alive.clear();
 +        return true;
 +      case "kill_feed_candidate": {
-+        const victim = this.find(event.victim, base);
++        const victim = this.findVictim(event.victim, base);
 +        if (!victim) return false;
 +        this.alive.set(victim.player.id, false);
 +        return true;
@@ -557,9 +611,12 @@ index 0000000..e677e61
 +    }
 +  }
 +
-+  private acceptHistory(entries: HistoryCandidate[] | undefined, base: IMatchData) {
++  private acceptHistory(
++    entries: HistoryCandidate[] | undefined,
++    base: IMatchData,
++    attack: number | undefined,
++  ) {
 +    const score = this.score;
-+    const attack = this.attackIndex;
 +    const initialAttack = this.roster?.teams.findIndex((t) => t.startsAttacking);
 +    const half = base.switchRound === 5 ? 4 : 12;
 +    if (
@@ -587,7 +644,7 @@ index 0000000..e677e61
 +      )
 +        return;
 +      const winningTeam = entry.winner_display_row === "attack_row" ? attack : 1 - attack;
-+      const attackingTeam = round <= half ? initialAttack : 1 - initialAttack;
++      const attackingTeam = attackingTeamIn(round, initialAttack, half);
 +      if (
 +        (reason === "detonated" && winningTeam !== attackingTeam) ||
 +        ((reason === "defused" || reason === "timeout") && winningTeam === attackingTeam)
@@ -612,13 +669,14 @@ index 0000000..e677e61
 +    const completed = this.score ? this.score[0] + this.score[1] : undefined;
 +    const currentRound =
 +      completed === undefined ? base.roundNumber : completed + (this.phase === "end" ? 0 : 1);
++    // The roster's starting side and the round number fix the current sides.
++    // Tab evidence lags at halftime until someone opens the board, and a
++    // misread board can report the wrong side, so it is only a fallback.
 +    const attackIndex =
-+      this.attackIndex ??
-+      (initialAttack !== undefined && initialAttack >= 0 && currentRound <= standardHalf * 2
-+        ? currentRound <= standardHalf
-+          ? initialAttack
-+          : 1 - initialAttack
-+        : base.teams.findIndex((team, i) => team.isAttacking && !base.teams[1 - i]?.isAttacking));
++      initialAttack !== undefined && initialAttack >= 0 && currentRound >= 1
++        ? attackingTeamIn(currentRound, initialAttack, standardHalf)
++        : (this.attackIndex ??
++          base.teams.findIndex((team, i) => team.isAttacking && !base.teams[1 - i]?.isAttacking));
 +    const identities = this.identities(base);
 +    const teams = base.teams.map((team, index) => ({
 +      ...team,

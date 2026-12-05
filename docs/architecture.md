@@ -100,7 +100,12 @@ recorded timing.
   44 and 72 and flooded the earlier 30/25 mask. Three plant screenshots score
   0.81 to 0.88 against the 0.60 cutoff, and HUD and lobby controls stay at or
   below 0.29. In Purdue mode, the kill feed tracks a row across slots and waits
-  for four matching frames before emitting a candidate. Its weapon templates
+  for four matching frames before emitting a candidate. The victim's colour
+  must appear somewhere in the last stretch before the portrait (x 395–455 of
+  the 506-px feed strip). A single column at 450 rejected most red-killer
+  rows, because teal victim halves fade to dark next to the portrait; on a
+  two-minute replay recording it caught 7 of 14 kills, and the range catches
+  all 14. Its weapon templates
   are mirrored relative to the scoreboard. `--kill-names` attempts victim OCR
   on the event crop. For these checks without scheduling scoreboard OCR, use
   `--events-only`. The round-win and victim-name flags still use Tesseract.
@@ -201,11 +206,22 @@ map list, logos, and series score still come from the production feed.
   one unresolved. Any unresolved round makes the frontend drop that snapshot's
   history, so it depends on a later Tab frame resolving every round. The
   overlay colours every past round by each team's current side, as the
-  in-game board does, so the whole graph flips at halftime. The
+  in-game board does, so the whole graph flips at halftime. The current side
+  comes from the roster's starting attacker and the round number, with
+  overtime alternating every round, because Tab evidence lags until someone
+  opens the board after halftime. Each snapshot's history is mapped with the
+  sides from its own matched player rows. A board without matched names is
+  not used, since a stale side would flip a tied score's history. The
   default round-win
   display is generic. Overtime, automatic map reset, and automatic series
   advancement are still unverified or unimplemented.
 - **Combat details.** An unambiguously matched victim can be marked dead.
+  Kill-feed OCR adds trailing marks ("duck *;", "Hammey —") and spaces guild
+  tags unevenly, so after an exact match fails the overlay compares letters
+  and digits only. It accepts one unique roster player whose name or alias of
+  four or more characters appears in the text, or whose name of six or more
+  is within two edits. Names the OCR can't read, such as Hangul, still need a
+  matching alias.
   Attacker identity and revive tracking are incomplete. The health bar uses
   the estimated fill without a numeric HP label in reader mode. Per-player
   ability charges aren't collected.

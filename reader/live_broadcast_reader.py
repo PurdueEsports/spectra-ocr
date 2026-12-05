@@ -235,7 +235,10 @@ class FastEvents:
                 left_coverage = left_near[positions - 10]
                 right_coverage = right_near[positions + 10]
                 contrast = left_coverage + right_coverage - left_near[positions + 10] - right_near[positions - 10]
-                valid = (left_coverage > .48) & (right_coverage > .48) & (right_near[450] > .27)
+                # The victim colour must reach the portrait end of the banner.
+                # Teal victim halves fade to dark beside the portrait, so a
+                # single column at 450 rejected most red-killer rows.
+                valid = (left_coverage > .48) & (right_coverage > .48) & (right_near[395:456].max() > .27)
                 if valid.any():
                     best = int(np.argmax(np.where(valid, contrast, -1)))
                     transitions.append((float(contrast[best]), int(positions[best]), direction))
