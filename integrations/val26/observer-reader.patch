@@ -1,8 +1,8 @@
 diff --git a/README.md b/README.md
-index ab8fecd..9e7a457 100644
+index ab8fecd..c99f1ce 100644
 --- a/README.md
 +++ b/README.md
-@@ -64,3 +64,53 @@ After that you can start the frontend by running `docker compose up -d` and the
+@@ -64,3 +64,54 @@ After that you can start the frontend by running `docker compose up -d` and the
  # DISCLAIMER
  
  Spectra-Frontend isn't endorsed by Riot Games and doesn't reflect the views or opinions of Riot Games or anyone officially involved in producing or managing Riot Games properties. Riot Games, and all associated properties are trademarks or registered trademarks of Riot Games, Inc.
@@ -46,8 +46,9 @@ index ab8fecd..9e7a457 100644
 +Spectra's server still provides team graphics, map vetoes, maps in the series,
 +series score and production controls. In reader mode, the frontend layers
 +current-map score, recognized scoreboard rows, approximate health, spike state,
-+and round wins on that feed. Regulation round history is accepted when the icon
-+sequence agrees with the score and side assignments. Recognized victim names can
++and round wins on that feed. The round graph shows known outcomes and leaves
++unreadable rounds blank. Scoreboard history must fit the score and side
++assignments. Recognized victim names can
 +mark a roster player dead.
 +Spend is the net credit drop from the first readable credit snapshot in that buy
 +phase. It includes refunds and cannot recover purchases made before that snapshot.
@@ -103,8 +104,21 @@ index 6cf46fb..a60f124 100644
        >
          <svg
            xmlns="http://www.w3.org/2000/svg"
+diff --git a/src/app/components/shopping/roundreasons/roundreasons.component.html b/src/app/components/shopping/roundreasons/roundreasons.component.html
+index 47477be..322df9d 100644
+--- a/src/app/components/shopping/roundreasons/roundreasons.component.html
++++ b/src/app/components/shopping/roundreasons/roundreasons.component.html
+@@ -115,7 +115,7 @@
+               @for (team of dataModel.teams(); track teamIndex; let teamIndex = $index) {
+                 @let record = team.roundRecord![recordIndex];
+
+-                @if (record.type === "upcoming" || record.type === "lost") {
++                @if (record.type === "upcoming" || record.type === "lost" || record.type === "unknown") {
+                   <!-- Upcoming/Lost round square -->
+                   <div
+                     class="flex items-center justify-center border-2 border-[#8D8D8D5E]"
 diff --git a/src/app/services/Types.ts b/src/app/services/Types.ts
-index e3c35e5..01831be 100644
+index e3c35e5..c77dc40 100644
 --- a/src/app/services/Types.ts
 +++ b/src/app/services/Types.ts
 @@ -57,6 +57,7 @@ export interface IPlayerData {
@@ -115,6 +129,15 @@ index e3c35e5..01831be 100644
    deathsThisRound: number;
    killedPlayerNames: string[];
    abilities: {
+@@ -68,7 +69,7 @@ export interface IPlayerData {
+ }
+
+ export interface IRoundReason {
+-  type: "lost" | "kills" | "defused" | "detonated" | "timeout" | "upcoming";
++  type: "lost" | "kills" | "defused" | "detonated" | "timeout" | "upcoming" | "unknown";
+   wasAttack: boolean;
+   round: number;
+ }
 diff --git a/src/app/services/dataModel.service.ts b/src/app/services/dataModel.service.ts
 index a02836e..1c37c48 100644
 --- a/src/app/services/dataModel.service.ts
@@ -217,15 +240,20 @@ index a02836e..1c37c48 100644
    private jsonToMap(json: string): Map<string, string> {
 diff --git a/src/app/services/observer-reader.ts b/src/app/services/observer-reader.ts
 new file mode 100644
-index 0000000..bbdb4c3
+index 0000000..5220942
 --- /dev/null
 +++ b/src/app/services/observer-reader.ts
-@@ -0,0 +1,568 @@
+@@ -0,0 +1,587 @@
 +import type { IMatchData, IPlayerData, IRoundReason } from "./Types";
 +
 +type Side = "attack" | "defense";
 +type Pair = [number, number];
 +type Field = { value: unknown; review?: boolean };
++type RoundOutcome = {
++  winner: number;
++  reason: "kills" | "defused" | "detonated" | "timeout";
++  winnerFromHud?: boolean;
++};
 +export interface ReaderRoster {
 +  // Array order matches the in-game HUD, left to right, including the right team.
 +  teams: [
@@ -350,7 +378,7 @@ index 0000000..bbdb4c3
 +  private observed = "";
 +  private lastClock?: number;
 +  private active = false;
-+  private history?: [IRoundReason[], IRoundReason[]];
++  private history = new Map<number, RoundOutcome>();
 +  private lastRoundWinTime?: number;
 +  private lastBoardTime?: number;
 +  private buyCredits = new Map<number, number>();
@@ -374,7 +402,7 @@ index 0000000..bbdb4c3
 +    this.observed = "";
 +    this.lastClock = undefined;
 +    this.active = false;
-+    this.history = undefined;
++    this.history.clear();
 +    this.lastRoundWinTime = undefined;
 +    this.lastBoardTime = undefined;
 +    this.buyCredits.clear();
@@ -625,22 +653,22 @@ index 0000000..bbdb4c3
 +  private appendRound(round: number, winner: number, base: IMatchData) {
 +    const initialAttack = this.roster?.teams.findIndex((t) => t.startsAttacking);
 +    if (initialAttack === undefined || initialAttack < 0) return;
-+    const previous = this.history ?? [[], []];
-+    if (previous[0].length !== round - 1 || previous[1].length !== round - 1) return;
 +    const half = base.switchRound === 5 ? 4 : 12;
 +    const attackingTeam = attackingTeamIn(round, initialAttack, half);
 +    const attackersWon = winner === attackingTeam;
 +    // After a plant, defenders can only win by defusing. Attackers who win
 +    // after a plant usually let it detonate, but may win by kills instead.
-+    const reason: IRoundReason["type"] = this.plantedThisRound
++    const reason: RoundOutcome["reason"] = this.plantedThisRound
 +      ? attackersWon
 +        ? "detonated"
 +        : "defused"
 +      : "kills";
-+    this.history = [0, 1].map((side) => [
-+      ...previous[side],
-+      { round, wasAttack: side === attackingTeam, type: side === winner ? reason : "lost" },
-+    ]) as [IRoundReason[], IRoundReason[]];
++    const previous = this.history.get(round);
++    this.history.set(round, {
++      winner,
++      reason: previous?.winner === winner ? previous.reason : reason,
++      winnerFromHud: true,
++    });
 +  }
 +
 +  private acceptHistory(
@@ -661,14 +689,14 @@ index 0000000..bbdb4c3
 +      entries.length > half * 2
 +    )
 +      return;
-+    const wins: Pair = [0, 0];
-+    const history: [IRoundReason[], IRoundReason[]] = [[], []];
++    const observed = new Map<number, RoundOutcome>();
 +    for (const [index, entry] of entries.entries()) {
 +      const round = index + 1;
++      if (entry.round !== round) return;
 +      const reason = entry.reason;
++      if (entry.winner_display_row === null && reason === null) continue;
 +      if (
-+        entry.round !== round ||
-+        !entry.winner_display_row ||
++        (entry.winner_display_row !== "attack_row" && entry.winner_display_row !== "defense_row") ||
 +        (reason !== "kills" &&
 +          reason !== "defused" &&
 +          reason !== "detonated" &&
@@ -682,16 +710,23 @@ index 0000000..bbdb4c3
 +        ((reason === "defused" || reason === "timeout") && winningTeam === attackingTeam)
 +      )
 +        return;
-+      wins[winningTeam]++;
-+      for (const side of [0, 1] as const) {
-+        history[side].push({
-+          round,
-+          wasAttack: side === attackingTeam,
-+          type: side === winningTeam ? reason : "lost",
-+        });
++      const previous = this.history.get(round);
++      if (previous?.winnerFromHud && previous.winner !== winningTeam) return;
++      observed.set(round, { winner: winningTeam, reason, winnerFromHud: previous?.winnerFromHud });
++    }
++    // An incomplete read can fill gaps, but conflicting reads must wait for a full board.
++    const history = new Map(this.history);
++    for (const [round, outcome] of observed) {
++      const previous = history.get(round);
++      if (observed.size === entries.length || !previous || previous.winner === outcome.winner) {
++        history.set(round, outcome);
 +      }
 +    }
-+    if (wins[0] === score[0] && wins[1] === score[1]) this.history = history;
++    const wins: Pair = [0, 0];
++    for (const { winner } of history.values()) {
++      wins[winner]++;
++    }
++    if (wins[0] <= score[0] && wins[1] <= score[1]) this.history = history;
 +  }
 +
 +  merge(base: IMatchData): IMatchData {
@@ -716,10 +751,17 @@ index 0000000..bbdb4c3
 +      roundsWon: this.score?.[index] ?? team.roundsWon,
 +      // Match the in-game board, which colours every past round by the team's
 +      // current side, so the whole graph flips at halftime.
-+      roundRecord:
-+        this.history?.[index]?.map((record) =>
-+          attackIndex >= 0 ? { ...record, wasAttack: index === attackIndex } : record,
-+        ) ?? team.roundRecord,
++      roundRecord: this.history.size && completed !== undefined
++        ? Array.from({ length: completed }, (_, slot): IRoundReason => {
++            const round = slot + 1;
++            const outcome = this.history.get(round);
++            return {
++              round,
++              wasAttack: index === attackIndex,
++              type: outcome ? (outcome.winner === index ? outcome.reason : "lost") : "unknown",
++            };
++          })
++        : team.roundRecord,
 +      players: identities[index].map((entry, slot) => {
 +        const source = team.players.find((p) => p.playerId === entry.id) ?? newPlayer(entry);
 +        const row = this.rows.get(entry.id);
@@ -763,7 +805,7 @@ index 0000000..bbdb4c3
 +    const reason =
 +      this.winner === undefined || this.completedRound === undefined
 +        ? undefined
-+        : this.history?.[this.winner]?.[this.completedRound - 1]?.type;
++        : this.history.get(this.completedRound)?.reason;
 +    return {
 +      ...base,
 +      teams: teams.map((team) => ({

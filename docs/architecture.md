@@ -194,8 +194,8 @@ map list, logos, and series score still come from the production feed.
   next improvement for a single-observer setup.
 - **Rounds and history.** The frontend rejects scoreboard snapshots captured
   before a confirmed round win and ignores repeated or older win events.
-  It accepts regulation history when the entries are complete, agree with
-  score totals, and fit the recorded side assignments. The Purdue extractor
+  The frontend accepts readable regulation outcomes that fit the score totals
+  and recorded side assignments. The Purdue extractor
   reads all 24 regulation positions, with rounds 13 to 24 after the halftime
   divider. A history icon is a few pixels wide, and compression makes the
   kills icon resemble detonated. The Purdue matcher blurs the icon mask
@@ -205,8 +205,8 @@ map list, logos, and series score still come from the production feed.
   and r - b above 40. Summit's tan walls (r - g up to 44) filled the looser
   mask and blanked every attacker win. On a
   WebP second-half screenshot it resolved 15 of 16 rounds correctly and left
-  one unresolved. Any unresolved round makes the frontend drop that snapshot's
-  history, so it depends on a later Tab frame resolving every round. The
+  one unresolved. The frontend shows the readable outcomes and leaves an
+  unresolved slot blank until a later Tab read fills it. The
   overlay colours every past round by each team's current side, as the
   in-game board does, so the whole graph flips at halftime. The current side
   comes from the roster's starting attacker and the round number, with
@@ -217,10 +217,9 @@ map list, logos, and series score still come from the production feed.
   `round_won` also appends that round right away, so the graph is current at
   every buy phase without Tab. Its reason is provisional: defused when the
   defenders win after a plant, detonated when the attackers do, and kills
-  otherwise. It is appended only when the stored history already holds every
-  earlier round. The next Tab history that matches the score replaces it with
-  the exact reasons, and a stale snapshot from before the win is too short to
-  do so. The default round-win
+  otherwise. The result appears at its round number even if earlier rounds
+  are missing. A later Tab read can fill the gaps and correct the provisional
+  reason when it agrees with the HUD winner. The default round-win
   display is generic. Overtime, automatic map reset, and automatic series
   advancement are still unverified or unimplemented.
 - **Combat details.** An unambiguously matched victim can be marked dead.
