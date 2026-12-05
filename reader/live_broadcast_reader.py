@@ -447,7 +447,9 @@ class PurdueBoardDetector:
         _, similarity, _, (x, y) = cv2.minMaxLoc(
             cv2.matchTemplate(search, self.template, cv2.TM_CCOEFF_NORMED)
         )
-        if similarity < .38:
+        # A VALORANT replay Tab board scored .33 here and its control frame .07.
+        # The earlier .38 cutoff from the original recordings rejected that board.
+        if similarity < .25:
             return None
         return (x - 32) * REFERENCE[0] / 1920, (y - 36) * REFERENCE[1] / 1080
 
