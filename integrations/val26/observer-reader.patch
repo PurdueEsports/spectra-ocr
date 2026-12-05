@@ -217,10 +217,10 @@ index a02836e..1c37c48 100644
    private jsonToMap(json: string): Map<string, string> {
 diff --git a/src/app/services/observer-reader.ts b/src/app/services/observer-reader.ts
 new file mode 100644
-index 0000000..435743e
+index 0000000..bbdb4c3
 --- /dev/null
 +++ b/src/app/services/observer-reader.ts
-@@ -0,0 +1,536 @@
+@@ -0,0 +1,568 @@
 +import type { IMatchData, IPlayerData, IRoundReason } from "./Types";
 +
 +type Side = "attack" | "defense";
@@ -343,6 +343,8 @@ index 0000000..435743e
 +  private attackIndex?: number;
 +  private phase?: "combat" | "shopping" | "end";
 +  private spike?: boolean;
++  // Whether the spike was planted during the current round.
++  private plantedThisRound = false;
 +  private completedRound?: number;
 +  private winner?: number;
 +  private observed = "";
@@ -366,6 +368,7 @@ index 0000000..435743e
 +    this.attackIndex = undefined;
 +    this.phase = undefined;
 +    this.spike = undefined;
++    this.plantedThisRound = false;
 +    this.completedRound = undefined;
 +    this.winner = undefined;
 +    this.observed = "";
@@ -581,6 +584,7 @@ index 0000000..435743e
 +      case "spike_planted":
 +        this.active = true;
 +        this.spike = true;
++        this.plantedThisRound = true;
 +        this.phase = "combat";
 +        return true;
 +      case "planted_indicator_cleared":
@@ -595,6 +599,8 @@ index 0000000..435743e
 +        this.score = event.score;
 +        this.completedRound = event.completed_round;
 +        this.winner = event.winner_display_side === "left" ? 0 : 1;
++        this.appendRound(event.completed_round, this.winner, base);
++        this.plantedThisRound = false;
 +        this.phase = "end";
 +        this.spike = false;
 +        this.lastClock = 0;
@@ -609,6 +615,32 @@ index 0000000..435743e
 +      default:
 +        return false;
 +    }
++  }
++
++  /**
++   * Add a finished round to the graph as soon as the HUD score changes, so
++   * each buy phase shows it without waiting for Tab. The reason is inferred
++   * from the spike; the next Tab history that matches the score replaces it.
++   */
++  private appendRound(round: number, winner: number, base: IMatchData) {
++    const initialAttack = this.roster?.teams.findIndex((t) => t.startsAttacking);
++    if (initialAttack === undefined || initialAttack < 0) return;
++    const previous = this.history ?? [[], []];
++    if (previous[0].length !== round - 1 || previous[1].length !== round - 1) return;
++    const half = base.switchRound === 5 ? 4 : 12;
++    const attackingTeam = attackingTeamIn(round, initialAttack, half);
++    const attackersWon = winner === attackingTeam;
++    // After a plant, defenders can only win by defusing. Attackers who win
++    // after a plant usually let it detonate, but may win by kills instead.
++    const reason: IRoundReason["type"] = this.plantedThisRound
++      ? attackersWon
++        ? "detonated"
++        : "defused"
++      : "kills";
++    this.history = [0, 1].map((side) => [
++      ...previous[side],
++      { round, wasAttack: side === attackingTeam, type: side === winner ? reason : "lost" },
++    ]) as [IRoundReason[], IRoundReason[]];
 +  }
 +
 +  private acceptHistory(

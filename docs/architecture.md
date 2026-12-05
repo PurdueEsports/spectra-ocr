@@ -213,8 +213,14 @@ map list, logos, and series score still come from the production feed.
   overtime alternating every round, because Tab evidence lags until someone
   opens the board after halftime. Each snapshot's history is mapped with the
   sides from its own matched player rows. A board without matched names is
-  not used, since a stale side would flip a tied score's history. The
-  default round-win
+  not used, since a stale side would flip a tied score's history. Each
+  `round_won` also appends that round right away, so the graph is current at
+  every buy phase without Tab. Its reason is provisional: defused when the
+  defenders win after a plant, detonated when the attackers do, and kills
+  otherwise. It is appended only when the stored history already holds every
+  earlier round. The next Tab history that matches the score replaces it with
+  the exact reasons, and a stale snapshot from before the win is too short to
+  do so. The default round-win
   display is generic. Overtime, automatic map reset, and automatic series
   advancement are still unverified or unimplemented.
 - **Combat details.** An unambiguously matched victim can be marked dead.
