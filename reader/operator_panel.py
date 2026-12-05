@@ -46,6 +46,7 @@ def project_path(path):
 class ReaderSession:
     def __init__(self):
         self.reader = self.relay = None
+        self.relay_port = None
         self.lock = Lock()
         self.relay_input = Lock()
         self.counts = Counter()
@@ -57,13 +58,49 @@ class ReaderSession:
         self.stopped_by_operator = False
 
     def running(self):
-        return any(process is not None and process.poll() is None for process in (self.reader, self.relay))
+        return self.reader is not None and self.reader.poll() is None
+
+    def relay_running(self):
+        return self.relay is not None and self.relay.poll() is None
+
+    def ensure_relay(self, config, current_map):
+        """Keep the relay up between reader sessions, so operator messages
+        such as the current map reach the overlay while no reader runs."""
+        port = config["relay_port"]
+        if self.relay_running() and self.relay_port == port:
+            return
+        if self.running():
+            raise ValueError("Stop the reader before changing the relay port")
+        self.stop_relay()
+        relay_command = [sys.executable, str(REPO / "reader/reader_relay.py"), "--stop-on-eof",
+                         "--port", str(port)]
+        self.relay = subprocess.Popen(relay_command, env=dict(os.environ, PYTHONUTF8="1"),
+                                      stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.relay_port = port
+        Thread(target=self.collect_logs, args=("relay", self.relay), daemon=True).start()
+        if current_map is not None:
+            self.send_current_map(current_map)
+
+    def send(self, event):
+        relay = self.relay
+        if relay is None or relay.poll() is not None:
+            return False
+        line = (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")
+        try:
+            with self.relay_input:
+                if relay.stdin.closed:
+                    return False
+                relay.stdin.write(line)
+                relay.stdin.flush()
+        except OSError:
+            return False
+        return True
 
     def start(self, config, current_map):
         if self.running():
             raise ValueError("A reader session is already running")
-        paths = {key: project_path(config[key]) for key in ("assets", "spike_template", "roster")}
-        load_roster(paths["roster"])
+        paths = {key: project_path(config[key]) for key in ("assets", "spike_template")}
+        roster = load_roster(project_path(config["roster"]))
         command = [sys.executable, str(REPO / "reader/live_broadcast_reader.py")]
         if config["video"]:
             source = project_path(config["video"])
@@ -80,26 +117,24 @@ class ReaderSession:
         for key in ("tesseract_library", "tessdata"):
             if config[key]:
                 command += ["--" + key.replace("_", "-"), str(project_path(config[key]))]
-        relay_command = [sys.executable, str(REPO / "reader/reader_relay.py"), "--stop-on-eof",
-                         "--port", str(config["relay_port"]), "--roster", str(paths["roster"])]
         env = dict(os.environ, PYTHONUTF8="1")
         with self.lock:
             self.counts.clear()
             self.logs.clear()
             self.events.clear()
             self.last_event = self.board_visible = self.last_score = None
-            self.roster = str(paths["roster"])
+            self.roster = str(project_path(config["roster"]))
             self.stopped_by_operator = False
-        self.relay = subprocess.Popen(relay_command, env=env, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.ensure_relay(config, current_map)
+        # Roster first, so the relay follows the reset with this match's roster.
+        if not (self.send(roster) and self.send({"type": "reader_reset"})):
+            raise ValueError("The relay is not accepting events. Check the relay log.")
         try:
-            if current_map is not None:
-                self.send_current_map(current_map)
             self.reader = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         except OSError:
             self.stop(operator_requested=False)
             raise
-        for name, process in (("reader", self.reader), ("relay", self.relay)):
-            Thread(target=self.collect_logs, args=(name, process), daemon=True).start()
+        Thread(target=self.collect_logs, args=("reader", self.reader), daemon=True).start()
         Thread(target=self.forward, args=(self.reader, self.relay), daemon=True).start()
 
     def collect_logs(self, label, process):
@@ -109,19 +144,7 @@ class ReaderSession:
                     self.logs.append(f"{label} | {line.decode(errors='replace').strip()}")
 
     def send_current_map(self, name):
-        relay = self.relay
-        if relay is None or relay.poll() is not None:
-            return False
-        line = (json.dumps({"type": "current_map", "map": name}) + "\n").encode("utf-8")
-        try:
-            with self.relay_input:
-                if relay.stdin.closed:
-                    return False
-                relay.stdin.write(line)
-                relay.stdin.flush()
-        except OSError:
-            return False
-        return True
+        return self.send({"type": "current_map", "map": name})
 
     def forward(self, reader, relay):
         with reader.stdout as incoming:
@@ -156,22 +179,34 @@ class ReaderSession:
                 if reader.poll() is None:
                     reader.terminate()
             finally:
-                with self.relay_input:
-                    try:
-                        relay.stdin.close()
-                    except OSError:
-                        pass
+                # The relay stays up for the next session. Clear this
+                # session's gameplay state the way a relay EOF would.
+                if self.relay is relay:
+                    self.send({"type": "reader_reset"})
+
+    @staticmethod
+    def end(process):
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
 
     def stop(self, operator_requested=True):
         self.stopped_by_operator = operator_requested
-        for process in (self.reader, self.relay):
-            if process is not None and process.poll() is None:
-                process.terminate()
+        self.end(self.reader)
+
+    def stop_relay(self):
+        relay, self.relay, self.relay_port = self.relay, None, None
+        if relay is not None:
+            with self.relay_input:
                 try:
-                    process.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
+                    relay.stdin.close()
+                except OSError:
+                    pass
+            self.end(relay)
 
     def status(self):
         with self.lock:
@@ -179,6 +214,7 @@ class ReaderSession:
             relay_code = self.relay.poll() if self.relay else None
             return {
                 "running": self.running(),
+                "relay_running": self.relay_running(),
                 "reader_exit": reader_code,
                 "stopped_by_operator": self.stopped_by_operator,
                 "relay_exit": relay_code,
@@ -226,6 +262,10 @@ class Operator:
         temporary.write_text(json.dumps(name) + "\n", encoding="utf-8")
         temporary.replace(self.map_settings)
         self.current_map = name
+        try:
+            self.session.ensure_relay(self.config, name)
+        except (OSError, ValueError):
+            pass
         return {"map": name, "sent": self.session.send_current_map(name)}
 
     def save_settings(self, data):
@@ -455,6 +495,10 @@ def main():
     args = parser.parse_args()
     panel = Operator(args.workspace.resolve())
     server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(panel))
+    try:
+        panel.session.ensure_relay(panel.config, panel.current_map)
+    except OSError as error:
+        print(f"Could not start the relay: {error}", file=sys.stderr, flush=True)
     print(f"Spectra OCR operator panel at http://127.0.0.1:{server.server_port}/", flush=True)
     try:
         server.serve_forever()
@@ -463,6 +507,7 @@ def main():
     finally:
         server.server_close()
         panel.session.stop()
+        panel.session.stop_relay()
 
 
 if __name__ == "__main__":

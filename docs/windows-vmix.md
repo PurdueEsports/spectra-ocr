@@ -51,21 +51,26 @@ preview, OCR candidates, and portrait scores stay on the reader PC. Review the
 ten player/agent selections and save the roster for the next start. This
 preserves your existing gameplay HUD slot order.
 
-Use **Start reader** and **Stop** to control the reader and relay from the panel.
-The panel shows score, Tab visibility, event counts, and recent logs. Enter a
+The panel starts the relay when it opens and keeps it running until the panel
+closes, so the overlay stays connected between matches. Use **Start reader**
+and **Stop** to control the reader. Starting the reader sends the saved roster
+and clears the previous match's gameplay state. Stopping it, or the reader
+exiting, clears that state again. A relay port change takes effect at the next
+reader start or map change while the reader is stopped. The panel shows score, Tab visibility, event counts, and recent logs. Enter a
 local path in **Replay video** to test without Windows desktop capture. It
 processes as quickly as the reader can. Clear the path before the show.
 
 Use **Current map** to replace the overlay's live map label and agent-select
 map art. Choose a map and click **Apply map**. The panel sends the change
-immediately when its relay is running and saves it for the next reader start.
+immediately, including between matches while the reader is stopped, and keeps it
+for later panel sessions.
 Set this for each map, or choose **Use Spectra map** to clear the override.
 Past and future maps, vetoes, and the series score still come from Spectra.
 The overlay URL needs the usual `reader` parameter.
 
 The operator panel listens on loopback. Keep using the existing LAN overlay URL
-in vMix. The vMix proxy serves the overlay and the relay stream. The panel owns
-only sessions started from its own controls, so use either the panel or the
+in vMix. The vMix proxy serves the overlay and the relay stream. The panel holds
+its relay port for as long as it is open, so use either the panel or the
 PowerShell launcher below for a given relay port. Stop live capture before
 capturing the desktop from the panel. Screenshot upload remains available
 during a reader session. Reviewed rosters take effect on the next start.
