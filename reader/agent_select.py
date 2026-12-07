@@ -12,6 +12,7 @@ import cv2
 import numpy as np
 
 from reader_relay import load_roster
+import project
 
 DEFAULT_LAYOUT = Path(__file__).with_name("templates") / "agent-select-side-columns.json"
 ICON_VARIANTS = {"GumshoeCam", "PineEvolution", "RiftTargeting", "SmonkNotDeadYet"}
@@ -37,6 +38,8 @@ def load_layout(path):
 
 
 class PortraitMatcher:
+    SIZES = (65, 74, 83, 91, 100, 110, 120, 131, 143)
+
     def __init__(self, assets):
         self.templates = {}
         for path in sorted((assets / "agents").glob("*Icon.webp")):
@@ -47,27 +50,28 @@ class PortraitMatcher:
             if image is None or image.ndim != 3 or image.shape[2] != 4:
                 continue
             variants = []
-            for size in (65, 74, 83, 91, 100, 110, 120, 131, 143):
+            for size in self.SIZES:
                 square = cv2.resize(image, (size, size), interpolation=cv2.INTER_AREA)
                 center = square[round(size * .20):round(size * .73),
                                 round(size * .20):round(size * .82)]
                 rgb = center[:, :, :3].astype(np.float32)
                 mask = (center[:, :, 3] > 220).astype(np.uint8)
                 if mask.any():
-                    variants.extend(((rgb, mask), (cv2.flip(rgb, 1), cv2.flip(mask, 1))))
+                    variants.extend(((size, rgb, mask), (size, cv2.flip(rgb, 1), cv2.flip(mask, 1))))
             if variants:
                 self.templates[agent] = variants
         if not self.templates:
             raise ValueError(f"No agent icon templates found under {assets / 'agents'}")
 
-    def match(self, crop):
+    def scores(self, crop, agents=None, sizes=None):
+        """Best similarity per agent, optionally limited to some agents and icon sizes."""
         scene = crop.astype(np.float32)
-        ranks = []
         height, width = scene.shape[:2]
-        for agent, templates in self.templates.items():
+        found = {}
+        for agent in agents or self.templates:
             best = 0.0
-            for icon, mask in templates:
-                if icon.shape[0] > height or icon.shape[1] > width:
+            for size, icon, mask in self.templates.get(agent, ()):
+                if sizes and size not in sizes or icon.shape[0] > height or icon.shape[1] > width:
                     continue
                 # The mask removes transparent pixels. Mirrored templates cover
                 # the portrait orientation used on the opposing side.
@@ -75,14 +79,82 @@ class PortraitMatcher:
                 finite = result[np.isfinite(result)]
                 if finite.size:
                     best = max(best, min(1.0, float(finite.max())))
-            ranks.append((best, agent))
-        ranks.sort(reverse=True)
+            found[agent] = best
+        return found
+
+    def match(self, crop, sizes=None):
+        return self.ranked(self.scores(crop, sizes=sizes))
+
+    @staticmethod
+    def ranked(scores):
+        ranks = sorted(((score, agent) for agent, score in scores.items()), reverse=True)
         best, agent = ranks[0]
         runner_up = ranks[1][0] if len(ranks) > 1 else 0.0
         return {
             "value": agent if best >= .64 and best - runner_up >= .075 else None,
             "candidates": [{"agent": key, "similarity": round(score, 3)} for score, key in ranks[:3]],
         }
+
+
+class PortraitCache:
+    """Agent matches for Tab row portraits, each distinct portrait matched once.
+
+    A full match takes about 0.3 s per portrait, too slow for every scoreboard
+    read. Tab reorders rows by score, but a player's portrait stays the same, so
+    a small thumbnail finds the earlier result. Live red rows can bring two
+    agents' thumbnails close, so a hit is confirmed by scoring the remembered
+    agent alone, which costs about a 30th of a full match.
+    """
+    SIZE = (101, 94)
+    THUMBNAIL = (16, 16)
+    TOLERANCE = 20
+    AGREEMENT = .05
+    LIMIT = 64
+
+    def __init__(self, matcher, sizes=(83,)):
+        self.matcher = matcher
+        self.sizes = sizes
+        self.entries = []
+        self.matches = 0
+
+    def lookup(self, portrait, thumbnail):
+        distances = sorted((float(np.abs(known - thumbnail).mean()), index)
+                           for index, (known, _) in enumerate(self.entries))
+        for distance, index in distances[:2]:
+            if distance >= self.TOLERANCE:
+                break
+            result = self.entries[index][1]
+            if not result["candidates"]:
+                continue
+            top = result["candidates"][0]
+            score = self.matcher.scores(portrait, [top["agent"]], self.sizes)[top["agent"]]
+            if score >= top["similarity"] - self.AGREEMENT:
+                return result
+        return None
+
+    def identify(self, crops):
+        """One {value, candidates, review} agent field per portrait crop."""
+        unknown = {"value": None, "candidates": [], "review": True}
+        portraits = [cv2.resize(crop, self.SIZE, interpolation=cv2.INTER_CUBIC) if crop.size else None
+                     for crop in crops]
+        thumbnails = [None if image is None else
+                      cv2.resize(image, self.THUMBNAIL, interpolation=cv2.INTER_AREA).astype(np.float32)
+                      for image in portraits]
+        results = [unknown if portrait is None else self.lookup(portrait, thumbnail)
+                   for portrait, thumbnail in zip(portraits, thumbnails)]
+        missing = [index for index, result in enumerate(results) if result is None]
+        if missing:
+            def match(index):
+                ranked = self.matcher.ranked(self.matcher.scores(portraits[index], sizes=self.sizes))
+                return {**ranked, "review": ranked["value"] is None}
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                for index, result in zip(missing, pool.map(match, missing)):
+                    results[index] = result
+                    self.entries.append((thumbnails[index], result))
+            self.matches += len(missing)
+            del self.entries[:-self.LIMIT]
+        return results
 
 
 def read_labels(crop, color, executable, language):
@@ -233,14 +305,15 @@ def update_roster(roster, cards, allow_fuzzy):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", type=Path)
-    parser.add_argument("--assets", type=Path, required=True, help="Spectra frontend public/assets directory")
+    parser.add_argument("--assets", type=Path, default=project.ASSETS, help="VAL26 public/assets directory")
     parser.add_argument("--layout", type=Path, default=DEFAULT_LAYOUT, help="Side-card crop layout JSON")
     parser.add_argument("--roster", type=Path, help="Manual roster for resolving the names")
     parser.add_argument("--write-roster", type=Path, help="Save an updated roster to a new file")
     parser.add_argument("--confirm-slot", action="append", default=[], metavar="SIDE:SLOT:PLAYER_ID",
                         help="Confirm a card name manually using a player ID from that side")
     parser.add_argument("--allow-fuzzy", action="store_true", help="Allow unique fuzzy name matches when saving")
-    parser.add_argument("--tesseract", default="tesseract", help="Path to the Tesseract executable")
+    parser.add_argument("--tesseract", default="tesseract",
+                        help="Tesseract executable (default: from PATH, or the Windows install folder)")
     parser.add_argument("--language", default="eng")
     args = parser.parse_args()
     if (args.write_roster or args.confirm_slot) and not args.roster:
@@ -251,7 +324,8 @@ def main():
             raise ValueError(f"Cannot read image: {args.image}")
         layout = load_layout(args.layout)
         roster = load_roster(args.roster)["roster"] if args.roster else None
-        results = inspect_frame(frame, layout, PortraitMatcher(args.assets), args.tesseract, args.language, roster)
+        results = inspect_frame(frame, layout, PortraitMatcher(args.assets),
+                                project.tesseract_executable(args.tesseract), args.language, roster)
         if args.confirm_slot:
             confirm_slots(results, roster, args.confirm_slot)
         print(json.dumps({"cards": results}, indent=2, ensure_ascii=True))

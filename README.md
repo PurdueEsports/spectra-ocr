@@ -1,153 +1,164 @@
 # Spectra OCR
 
-Read the visible VALORANT observer HUD and scoreboard, then publish local gameplay
-telemetry for Spectra. The optional VAL26 patch combines reader events with
-Spectra's team graphics, vetoes, series maps, and series score.
+Spectra OCR reads the VALORANT observer HUD and scoreboard from the screen and
+sends the live gameplay data to a patched Spectra VAL26 overlay in vMix. Spectra
+still supplies team graphics, vetoes, series maps and the series score. The
+reader adds round state, kills, deaths, spike plants and the spike carrier,
+round wins and the round graph, approximate HP, guns, shields, ult charge,
+credits and K/D/A.
 
 **VAL26 modification notice.** This repository distributes a patch that modifies
-Spectra Frontend VAL26 to receive reader events and render approximate HP. See the
-fork's [Elastic License 2.0](integrations/val26/LICENSE.md).
+Spectra Frontend VAL26 so it can receive reader events and show approximate HP.
+See the fork's [Elastic License 2.0](integrations/val26/LICENSE.md).
+
+## Quick start (Windows observer PC)
+
+You need these:
+
+- 64-bit Python 3.12
+- Git
+- Node.js LTS
+- 64-bit Tesseract, with English `eng.traineddata` and its DLL
+
+Install Python first, then run this from the repository root in PowerShell:
+
+```powershell
+py -3.12 spectra.py setup
+```
+
+Setup offers to install any of the other three that are missing with winget.
+Pass `--yes` to install them without asking.
+
+Setup does the following:
+
+- creates `.venv`;
+- installs the Python requirements, including DXcam;
+- clones VAL26 at the pinned commit and applies the
+  [observer-reader patch](integrations/val26/observer-reader.patch);
+- builds the overlay;
+- creates `roster.local.json` from the [example](examples/roster.json).
+
+You can rerun setup at any time. It skips work that is already done.
+
+To start a show, double-click **Start Spectra OCR.cmd**, or run
+`.venv\Scripts\python.exe spectra.py start`. The operator panel opens at
+http://127.0.0.1:8766/. Other PCs on the network can open it too, at the address
+the console prints. They can operate the reader, but paths and server settings
+can only be changed on the reader PC. From there you can:
+
+- set up capture and Tesseract;
+- prepare the roster from an agent-select screenshot, or mid-map from the Tab
+  board and top bar;
+- start and stop the reader for each map;
+- copy the vMix browser input URLs.
+
+The [show-day guide](docs/windows-vmix.md) covers the full Windows and vMix
+setup.
+
+## Launcher commands
+
+Run each command as `python spectra.py COMMAND`. Once setup has finished, any
+Python works; commands that need OpenCV use `.venv` automatically.
+
+| Command | What it does |
+| --- | --- |
+| `setup [--postgame]` | Installs or updates everything. `--postgame` adds the post-game graphic dependencies and generator, and `--update-patch` replaces an older patch in the VAL26 checkout. |
+| `start` | Opens the operator panel. The panel runs the reader, the relay and the vMix overlay server. |
+| `doctor` | Checks this PC's setup without starting anything. |
+| `demo [--relay-port 8765]` | Previews the overlay at http://127.0.0.1:48765/ with a scripted mock match, or with a running relay. |
+| `replay VIDEO --out events.jsonl` | Runs the reader with the panel's detectors on a recording. Other flags pass through to the reader. |
+| `test` | Runs the automated tests. |
+
+## How it fits together
+
+```mermaid
+flowchart LR
+    game["VALORANT observer display"] --> reader["Reader (subprocess)"]
+    subgraph panel["Operator panel process"]
+        feed["Event feed"]
+        relay["Relay :8765"]
+        overlay["Overlay server :8080"]
+        ui["Panel UI :8766"]
+    end
+    reader -- "NDJSON on stdout" --> feed
+    feed --> relay
+    feed --> overlay
+    overlay -- "overlay, /events, /postgame" --> vmix["vMix browser input"]
+    spectra["Spectra services"] --> vmix
+```
+
+The panel serves the built overlay, the reader's event stream and the post-game
+page from a single LAN port, so vMix needs no separate web server. The relay
+port carries the same stream for `curl`, the demo and post-game lookups. The
+[engineering guide](docs/architecture.md) covers the event contract and the
+detectors.
 
 | Path | Purpose |
 | --- | --- |
-| `reader/` | Live reader, still-frame and agent-select extractors, local relay, operator panel, and capture profiles |
+| `spectra.py` | Launcher for setup, the panel, the demo, replays and tests |
+| `reader/` | Reader, operator panel, relay, overlay server, post-game page and renderer, and still-frame and agent-select tools |
+| `reader/project.py` | Shared default paths, ports and the pinned VAL26 commit |
 | `integrations/val26/` | Patch for the VAL26 frontend fork |
-| `demo/` | Mock Spectra server and synthetic gameplay sequence |
-| `examples/` | Sample manual roster |
-| `deploy/windows/` | Observer-PC launcher and vMix LAN proxy example |
+| `demo/` | Mock Spectra server with synthetic events |
+| `examples/` | Sample roster |
+| `tests/` | Detector, relay, overlay server, panel and project tests |
+| `docs/` | [Show-day guide](docs/windows-vmix.md), [engineering guide](docs/architecture.md) and [roadmap](docs/roadmap.md) |
 
-For contributor and agent handoff, see [AGENTS.md](AGENTS.md) and the
-[engineering guide](docs/architecture.md).
+Local files stay out of Git:
 
-The original project checkouts, recordings, and generated outputs are local
-working files. Put local checkouts under `work/` and captures under `recordings/`
-or `captures/`.
+- `.venv/`;
+- `roster.local.json`;
+- recordings under `recordings/`;
+- panel settings and graphics under `captures/`;
+- the VAL26 and post-game checkouts that setup clones into `vendor/`.
 
-## Reader setup
+## Development on Linux or macOS
 
-For running the reader on the same Windows PC as VALORANT and rendering in vMix
-on a second PC, follow the [Windows and vMix setup](docs/windows-vmix.md),
-including the [local operator panel](docs/windows-vmix.md#local-operator-panel).
-
-Python 3, OpenCV, NumPy, and Tesseract are required for OCR. Install Tesseract with
-its English language data and shared library separately. On Windows, the live
-reader can take an explicit DLL and language-data directory using
-`--tesseract-library` and `--tessdata`.
+Live capture needs Windows, but everything else runs elsewhere. Install
+Tesseract (for example, `tesseract-ocr` on Debian or Ubuntu), then run:
 
 ```bash
-python -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
+python3 spectra.py setup
+python3 spectra.py test
+python3 spectra.py replay recordings/observer.mp4 --out reader-events.jsonl
+python3 reader/reader_relay.py --replay reader-events.jsonl --roster roster.local.json
 ```
 
-On PowerShell, activate with `.\.venv\Scripts\Activate.ps1`.
+To watch a replay in the overlay:
 
-The reader accepts the VAL26 or upstream Spectra frontend's `public/assets`
-directory. For spike recognition, supply the `cropped_spike.png` template from
-[Live-Valorant-Overlay](https://github.com/deepsidh9/Live-Valorant-Overlay).
-These external assets stay in their own checkouts:
+1. Run the relay command in one terminal.
+2. Run `python3 spectra.py demo --relay-port 8765` in another.
+3. Open http://127.0.0.1:48765/overlay?groupCode=DEMO&reader=%2Fevents.
 
-```bash
-mkdir -p work
-git clone https://github.com/nobiiVAL/Spectra-Frontend-VAL26.git work/Spectra-Frontend-VAL26
-git clone https://github.com/deepsidh9/Live-Valorant-Overlay.git work/Live-Valorant-Overlay
-```
+The demo uses fictional teams and players. It listens on every interface, so
+other devices can open it at this PC's address. Set `SPECTRA_LAN_IP` to listen
+on one address only.
 
-From the repository root, replay an observer recording and save the event stream:
+The panel also runs off Windows. Enter a path in **Replay video** to process a
+recording instead of capturing the desktop.
 
-```bash
-python reader/live_broadcast_reader.py recordings/observer.mp4 \
-  --assets work/Spectra-Frontend-VAL26/public/assets \
-  --spike-template work/Live-Valorant-Overlay/app/templates/spike_templates/cropped_spike.png \
-  --layout purdue --round-wins --health-bars --kill-names > reader-events.jsonl
-```
-
-Use a capture-device index such as `0` in place of the filename for live input.
-Use `--events-only` to skip scoreboard OCR. The still-frame extractor is
-`reader/extract_broadcast_frame.py` and accepts a still image, `--assets`, and
-`--layout`.
-
-## Connect VAL26
-
-The patch was prepared against fork commit
-[`3f82fd7`](https://github.com/nobiiVAL/Spectra-Frontend-VAL26/commit/3f82fd7b013f04ed84c2d20fece83f52ffd2560e).
-Apply it in a checkout of that commit:
-
-```bash
-git -C work/Spectra-Frontend-VAL26 apply --check ../../integrations/val26/observer-reader.patch
-git -C work/Spectra-Frontend-VAL26 apply ../../integrations/val26/observer-reader.patch
-```
-
-Copy `examples/roster.json` to `roster.local.json` and fill in both teams in HUD
-left-to-right order. Each team lists its five players in portrait order and
-exactly one team starts on attack. Use unique numeric IDs and Spectra's internal
-agent asset keys.
-
-The [agent-select matcher](docs/architecture.md#agent-select-roster-preparation)
-can fill agent picks from a calibrated spectator screenshot while preserving the
-manually confirmed gameplay HUD order.
-
-To replay the saved events to the frontend:
-
-```bash
-python reader/reader_relay.py --replay reader-events.jsonl --roster roster.local.json
-```
-
-For live use, pipe the live reader's stdout into the same relay command without
-`--replay`. Add `&reader=http%3A%2F%2F127.0.0.1%3A8765%2Fevents` to your usual
-VAL26 match-overlay URL. Run the relay where the browser source can reach it.
-The relay listens on loopback.
-
-## Local demo
-
-Build the patched fork first. This revision's npm lockfile is out of sync with its
-manifest, so install the fork's dependencies without updating its lockfile:
-
-```bash
-npm --prefix work/Spectra-Frontend-VAL26 install --package-lock=false
-npm --prefix work/Spectra-Frontend-VAL26 run build
-npm --prefix demo ci
-npm --prefix demo start
-```
-
-Open [the local preview](http://127.0.0.1:48765/). Refresh to replay the scripted
-buy, combat, spike plant, and round-win sequence. The demo uses fictional teams,
-players, and scoreboard data.
-
-To show live reader events with the demo's fictional teams, start the relay
-first, then start the demo with `SPECTRA_RELAY_PORT` set to the relay port. The
-demo forwards the relay at its own `/events`, so the same overlay URL works:
-
-```powershell
-$env:SPECTRA_RELAY_PORT = '8765'
-npm --prefix demo start
-```
-
-The demo listens on loopback. Every endpoint the page uses is same-origin, so
-other devices can open it when you bind it to this PC's LAN address with
-`SPECTRA_LAN_IP`. The relay itself stays on loopback:
-
-```powershell
-$env:SPECTRA_LAN_IP = '192.168.1.50' # Replace with this PC's LAN IP.
-$env:SPECTRA_RELAY_PORT = '8765'
-npm --prefix demo start
-```
-
-Then open `http://192.168.1.50:48765/overlay?groupCode=DEMO&reader=%2Fevents`
-from this PC or another device on the network. The demo answers only on that
-address, so `127.0.0.1` stops working until you clear `SPECTRA_LAN_IP`. Allow
-inbound TCP 48765 in Windows Firewall for that network only, because anyone who
-can reach the port can view the overlay and its event stream. The overlay
-reconnects to the event stream after a relay restart.
-
-You can also publish the loopback demo through an HTTPS tunnel that runs on this
-PC, such as `ngrok http 48765`. Use the tunnel's address with the same path.
+Manual patch and npm steps, the event contract, and the calibration cases are in
+the [engineering guide](docs/architecture.md).
 
 ## Current coverage
 
-Scoreboard layouts and the top HUD are calibrated to recorded observer frames.
-The reader has replay coverage for guns, ult charge, current credits, K/D/A,
-kills, spike plants, round wins, and approximate HP. It uses a manual roster.
-Buy/combat inference, roster matching, and round-history coverage still need
-full-map live validation. The separately sourced spike template remains under
-[Live-Valorant-Overlay's MIT license](https://github.com/deepsidh9/Live-Valorant-Overlay/blob/main/LICENSE).
+Scoreboard layouts and the top HUD are calibrated to recorded observer frames at
+1920×1080. Replays cover:
+
+- guns, ult charge, credits and K/D/A;
+- kills, spike plants and round wins;
+- approximate HP.
+
+Partial HP, shields, the spike carrier and top-bar deaths are calibrated on
+screenshots only and still need a replay check.
+
+The roster is entered by hand, or filled from an agent-select or in-game Tab
+screenshot. Tab rows whose names OCR can't read, such as Korean names, are
+placed by their portrait agent. The kill feed can't read those names either,
+so their deaths come from the top-bar portraits.
+Buy/combat inference, roster matching and round history still need validation
+over a full live map. Open items are in the [roadmap](docs/roadmap.md).
+
+The spike template in `reader/templates/spike.png` comes from
+[Live-Valorant-Overlay](https://github.com/deepsidh9/Live-Valorant-Overlay) and is
+used under its [MIT license](reader/templates/spike.LICENSE).

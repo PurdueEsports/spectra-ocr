@@ -1,12 +1,32 @@
-"""Serve the observer reader's newline-delimited JSON as a local EventSource."""
+"""Serve the observer reader's newline-delimited JSON as an EventSource."""
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import queue
+import socket
 import sys
 import threading
 import time
+
+import project
+
+
+class ExclusiveServer(ThreadingHTTPServer):
+    """A threaded HTTP server that fails if another program holds the port.
+
+    On Windows, SO_REUSEADDR lets a second socket share a port that is in use,
+    so a clash with a second panel or another server would go unnoticed.
+    """
+
+    daemon_threads = True
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self):
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
 
 def load_roster(path):
@@ -43,7 +63,8 @@ class LiveFeed:
             kind = event.get("type")
             if kind == "roster":
                 self.roster = event
-            if kind in ("scoreboard", "approximate_health", "round_won", "hud_score", "round_clock", "current_map"):
+            if kind in ("scoreboard", "approximate_health", "round_won", "hud_score", "round_clock", "current_map",
+                        "spike_carrier", "hud_alive"):
                 self.latest[kind] = self.sequence, event
             elif kind in ("spike_planted", "planted_indicator_cleared"):
                 self.latest["spike"] = self.sequence, event
@@ -87,9 +108,96 @@ class LiveFeed:
         self.publish({"type": "reader_reset"})
 
 
+def write_event(wfile, event):
+    wfile.write(("data: " + json.dumps(event, ensure_ascii=False) + "\n\n").encode())
+    wfile.flush()
+
+
+def send_stream_headers(handler, origin=None):
+    handler.send_response(200)
+    handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
+    handler.send_header("Cache-Control", "no-cache")
+    if origin:
+        handler.send_header("Access-Control-Allow-Origin", origin)
+    handler.send_header("X-Accel-Buffering", "no")
+    handler.end_headers()
+
+
+def stream_live(wfile, feed, keepalive=10):
+    """Send the cached state, then live events, until the client disconnects."""
+    subscriber = feed.subscribe()
+    try:
+        while True:
+            try:
+                event = subscriber.get(timeout=keepalive)
+            except queue.Empty:
+                wfile.write(b": keepalive\n\n")
+                wfile.flush()
+                continue
+            if event is None:
+                return
+            write_event(wfile, event)
+            if event.get("type") == "reader_reset" and feed.roster:
+                write_event(wfile, feed.roster)
+    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+        pass
+    finally:
+        feed.unsubscribe(subscriber)
+
+
+def stream_replay(wfile, replay, roster=None, speed=1.0, keepalive=10):
+    """Play a recorded event list from the start, timed by capture time."""
+    try:
+        write_event(wfile, {"type": "reader_reset"})
+        if roster:
+            write_event(wfile, roster)
+        start = time.monotonic()
+        for event in replay:
+            time.sleep(max(0, start + event["time"] / speed - time.monotonic()))
+            write_event(wfile, event)
+        while True:
+            time.sleep(keepalive)
+            wfile.write(b": keepalive\n\n")
+            wfile.flush()
+    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+        pass
+
+
+def load_replay(path, clip=None):
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    clips = {row.get("clip") for row in rows}
+    if len(clips) > 1 and not clip:
+        raise ValueError("--clip is required for a combined replay")
+    replay = sorted((row for row in rows if not clip or row.get("clip") == clip), key=lambda row: row["time"])
+    if not replay:
+        raise ValueError("No events found for this replay selection")
+    return replay
+
+
+def make_handler(feed=None, replay=None, roster=None, speed=1.0, origin="*"):
+    """Serve /events from a live feed, or from a replay for each connection."""
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != "/events":
+                self.send_error(404)
+                return
+            send_stream_headers(self, origin)
+            if replay is not None:
+                stream_replay(self.wfile, replay, roster, speed)
+            else:
+                stream_live(self.wfile, feed)
+
+        def log_message(self, *_args):
+            pass
+
+    return Handler
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--host", default=project.BIND_HOST,
+                        help="address to listen on (default: every interface; 127.0.0.1 for this PC only)")
+    parser.add_argument("--port", type=int, default=project.RELAY_PORT)
     parser.add_argument("--origin", default="*", help="Allowed frontend origin")
     parser.add_argument("--roster", type=Path, help="Optional ordered ten-player roster JSON")
     parser.add_argument("--replay", type=Path, help="Replay a JSONL file per connection instead of reading stdin")
@@ -101,70 +209,12 @@ def main():
         parser.error("--speed must be positive")
     try:
         roster = load_roster(args.roster)
-        replay = None
-        if args.replay:
-            rows = [json.loads(line) for line in args.replay.read_text(encoding="utf-8").splitlines() if line.strip()]
-            clips = {row.get("clip") for row in rows}
-            if len(clips) > 1 and not args.clip:
-                parser.error("--clip is required for a combined replay")
-            replay = sorted((row for row in rows if not args.clip or row.get("clip") == args.clip),
-                            key=lambda row: row["time"])
-            if not replay:
-                parser.error("No events found for this replay selection")
+        replay = load_replay(args.replay, args.clip) if args.replay else None
     except (ValueError, OSError, KeyError, TypeError) as error:
         parser.error(str(error))
     feed = LiveFeed(roster)
-
-    class Handler(BaseHTTPRequestHandler):
-        def write_event(self, event):
-            self.wfile.write(("data: " + json.dumps(event, ensure_ascii=False) + "\n\n").encode())
-            self.wfile.flush()
-
-        def do_GET(self):
-            if self.path != "/events":
-                self.send_error(404)
-                return
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Access-Control-Allow-Origin", args.origin)
-            self.send_header("X-Accel-Buffering", "no")
-            self.end_headers()
-            subscriber = feed.subscribe() if replay is None else None
-            try:
-                if replay is not None:
-                    self.write_event({"type": "reader_reset"})
-                    if roster:
-                        self.write_event(roster)
-                    start = time.monotonic()
-                    for event in replay:
-                        time.sleep(max(0, start + event["time"] / args.speed - time.monotonic()))
-                        self.write_event(event)
-                while True:
-                    event = None
-                    try:
-                        if subscriber is None:
-                            time.sleep(10)
-                        else:
-                            event = subscriber.get(timeout=10)
-                            if event is None:
-                                return
-                    except queue.Empty:
-                        pass
-                    if event is None:
-                        self.wfile.write(b": keepalive\n\n")
-                        self.wfile.flush()
-                    else:
-                        self.write_event(event)
-                        if event.get("type") == "reader_reset" and feed.roster:
-                            self.write_event(feed.roster)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-            finally:
-                if subscriber is not None:
-                    feed.unsubscribe(subscriber)
-
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    handler = make_handler(feed, replay, roster, args.speed, args.origin)
+    server = ExclusiveServer((args.host, args.port), handler)
     if replay is None:
         def run_live():
             feed.read_stdin()
@@ -173,7 +223,8 @@ def main():
 
         threading.Thread(target=run_live, daemon=True).start()
     try:
-        print(f"Observer relay listening at http://127.0.0.1:{args.port}/events", file=sys.stderr)
+        print(f"Observer relay listening at http://{project.url_host(args.host)}:{args.port}/events",
+              file=sys.stderr)
         server.serve_forever()
     except KeyboardInterrupt:
         pass

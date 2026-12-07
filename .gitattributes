@@ -1,0 +1,4 @@
+# Batch files need CRLF line endings on Windows.
+*.cmd text eol=crlf
+# git apply rejects patches whose line endings were converted on checkout.
+*.patch -text

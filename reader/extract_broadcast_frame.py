@@ -6,6 +6,7 @@ Coordinates are calibrated to the sample and scaled to frames with the same fram
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+import functools
 import json
 from pathlib import Path
 import re
@@ -14,9 +15,16 @@ import subprocess
 import cv2
 import numpy as np
 
+import project
+
 REFERENCE = (1432, 807)
 PURDUE_CLOCK_1440P = (1231, 39, 1326, 87)
 ROW_Y = [264, 290, 315, 341, 366, 437, 462, 488, 514, 539]
+# Spike-carrier icon similarity. On two 1024x575 screenshots the icon scored
+# .62-.69 and every other top-bar slot and Tab margin under .07. Between the
+# two cutoffs the reading is unknown.
+CARRIER_SIMILARITY = .55
+CARRIER_CLEAR = .40
 CELLS = {
     "name": (478, 570), "ultimate": (628, 675), "kills": (701, 724),
     "deaths": (731, 753), "assists": (761, 784), "credits": (925, 959),
@@ -30,7 +38,7 @@ FORMATS = {
 }
 
 
-def read_text(crop, field):
+def read_text(crop, field, tesseract="tesseract"):
     gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
     gray = cv2.resize(gray, None, fx=6, fy=6, interpolation=cv2.INTER_CUBIC)
     variants = ((145, 7), (165, 7), (130, 7), (155, 8))
@@ -38,7 +46,7 @@ def read_text(crop, field):
     for threshold, page_mode in variants:
         prepared = np.where(gray >= threshold, 0, 255).astype(np.uint8)
         prepared = cv2.copyMakeBorder(prepared, 12, 12, 12, 12, cv2.BORDER_CONSTANT, value=255)
-        command = ["tesseract", "stdin", "stdout", "--psm", str(page_mode)]
+        command = [tesseract, "stdin", "stdout", "--psm", str(page_mode)]
         if field in FORMATS:
             command += ["-c", "tessedit_char_whitelist=0123456789,/:READY"]
         result = subprocess.run(
@@ -93,6 +101,42 @@ def mask_credit_symbol(crop, threshold=130):
     return cleaned
 
 
+def red_icon(image):
+    b, g, r = cv2.split(image.astype(np.int16))
+    # The planted icon is saturated red (r - g above 130). Warm walls such
+    # as Summit's tan plaster reach r - g 44 and r - b 72, and the earlier
+    # 30/25 cutoffs flooded the timer crop on those backgrounds.
+    return (r - g > 70) & (r - b > 60) & (r > 105)
+
+
+@functools.lru_cache(maxsize=4)
+def spike_mask(path=project.SPIKE_TEMPLATE):
+    """The spike icon's shape from the red planted-spike template.
+
+    The white carrier icon below a top-bar portrait and beside a Tab row has
+    the same triangle and holes, so its white mask matches this one.
+    """
+    source = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    if source is None:
+        raise ValueError(f"Cannot read planted-spike template: {path}")
+    mask = red_icon(source).astype(np.uint8)
+    x, y, width, height = cv2.boundingRect(mask)
+    if not width or not height:
+        raise ValueError("Planted-spike template must contain the red icon")
+    return mask[y:y + height, x:x + width].astype(np.float32)
+
+
+def carrier_icon(mask, widths, template=None):
+    """Whether a white mask shows the spike-carrier icon: True, False, or None when unclear."""
+    if mask.mean() > .5:
+        # Bright scenery floods the mask and can't confirm either way.
+        return {"value": None, "similarity": None, "review": True}
+    result = match_icon(mask, {"spike": spike_mask() if template is None else template}, widths)
+    similarity = result["candidates"][0]["similarity"] if result["candidates"] else 0.0
+    value = True if similarity >= CARRIER_SIMILARITY else False if similarity < CARRIER_CLEAR else None
+    return {"value": value, "similarity": similarity, "review": value is None}
+
+
 def template_masks(directory, suffix):
     masks = {}
     for path in sorted(directory.glob(f"*{suffix}.webp")):
@@ -129,7 +173,8 @@ def match_icon(mask, templates, widths, minimum=0.70, margin=0.05):
     }
 
 
-def extract(frame, assets, layout="broadcast", live_reader=None, loaded_templates=None, board_offset=(0, 0)):
+def extract(frame, assets, layout="broadcast", live_reader=None, loaded_templates=None, board_offset=(0, 0),
+            portraits=None):
     height, width = frame.shape[:2]
     sx, sy = width / REFERENCE[0], height / REFERENCE[1]
 
@@ -142,8 +187,11 @@ def extract(frame, assets, layout="broadcast", live_reader=None, loaded_template
         l, t, r, b = box
         return crop((l + dx, t + dy, r + dx, b + dy))
 
-    def icon(box, templates, widths, **confidence):
+    def icon(box, templates, widths, empty=None, **confidence):
         mask = board_crop(box).min(axis=2) > 175
+        if empty is not None and mask.mean() < .01:
+            # A blank cell is a known value (no shield), not an unreadable one.
+            return {"value": empty, "candidates": [], "review": False}
         return match_icon(mask, templates, sorted({max(1, round(w * sx)) for w in widths}), **confidence)
 
     rows = ROW_Y
@@ -197,11 +245,13 @@ def extract(frame, assets, layout="broadcast", live_reader=None, loaded_template
     def prepared(image, field):
         return mask_credit_symbol(image) if layout == "purdue" and field == "credits" else image
 
-    def run(job):
-        field, box = job
-        return read_text(prepared(crop(box), field), field)
-
     if live_reader is None:
+        tesseract = project.tesseract_executable()
+
+        def run(job):
+            field, box = job
+            return read_text(prepared(crop(box), field), field, tesseract)
+
         with ThreadPoolExecutor(max_workers=6) as pool:
             text = dict(zip(jobs, pool.map(run, jobs.values())))
     else:
@@ -233,9 +283,25 @@ def extract(frame, assets, layout="broadcast", live_reader=None, loaded_template
         player["row"] = row + 1
         player["weapon"] = icon((790, y - 12, 875, y + 11), weapons, range(15, 75))
         player["armor_icon"] = icon(
-            (878, y - 9, 900, y + 9), shields, range(8, 18), minimum=0.67, margin=0.025,
+            (878, y - 9, 900, y + 9), shields, range(8, 18), empty="None", minimum=0.67, margin=0.025,
         )
         players.append(player)
+    if layout == "purdue" and portraits is not None:
+        # The row portrait identifies a player whose name OCR can't read.
+        left, right = (x * REFERENCE[0] / 2560 for x in (760, 816))
+        half = 26 * REFERENCE[1] / 1440
+        agents = portraits.identify([board_crop((left, y - half, right, y + half)) for y in rows])
+        for player, agent in zip(players, agents):
+            player["agent"] = agent
+    if layout == "purdue":
+        # The carrier's row has the white spike icon on a tan square left of
+        # the portrait.
+        left, right = (x * REFERENCE[0] / 2560 for x in (704, 762))
+        half = 26 * REFERENCE[1] / 1440
+        widths = sorted({max(1, round(w * sx)) for w in range(22, 33)})
+        for player, y in zip(players, rows):
+            mask = board_crop((left, y - half, right, y + half)).min(axis=2) > 175
+            player["spike"] = carrier_icon(mask, widths)
 
     if layout == "purdue":
         for field, fallback in (("attacker_score", "hud_right_score"),
@@ -314,7 +380,7 @@ def extract(frame, assets, layout="broadcast", live_reader=None, loaded_template
         "limitations": [
             "Single frame, calibrated regions. OCR votes and icon similarities are not probabilities.",
             "Round history matches are provisional and use display rows, not tournament team IDs.",
-            "Alive state, spike possession, agent identities, and round phase are not inferred.",
+            "Alive state, spike possession, and round phase are not inferred.",
         ],
     }
 
@@ -322,7 +388,7 @@ def extract(frame, assets, layout="broadcast", live_reader=None, loaded_template
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", type=Path)
-    parser.add_argument("--assets", required=True, type=Path, help="Spectra Frontend public/assets directory")
+    parser.add_argument("--assets", type=Path, default=project.ASSETS, help="VAL26 public/assets directory")
     parser.add_argument("--layout", choices=("broadcast", "purdue"), default="broadcast")
     args = parser.parse_args()
     frame = cv2.imread(str(args.image))
@@ -330,7 +396,12 @@ def main():
         parser.error(f"Cannot read image: {args.image}")
     if not (args.assets / "weapons").is_dir():
         parser.error("The assets directory must contain Spectra's weapons subdirectory")
-    print(json.dumps(extract(frame, args.assets, args.layout), indent=2, ensure_ascii=False))
+    # ASCII escapes keep the JSON intact when Windows redirects stdout in a legacy code page.
+    portraits = None
+    if args.layout == "purdue":
+        from agent_select import PortraitCache, PortraitMatcher
+        portraits = PortraitCache(PortraitMatcher(args.assets))
+    print(json.dumps(extract(frame, args.assets, args.layout, portraits=portraits), indent=2, ensure_ascii=True))
 
 
 if __name__ == "__main__":

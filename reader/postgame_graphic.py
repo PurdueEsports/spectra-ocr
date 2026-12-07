@@ -17,12 +17,13 @@ from urllib.request import Request, urlopen
 from uuid import UUID
 
 from reader_relay import load_roster
+import project
 
 
 API = "https://api.henrikdev.xyz/valorant/v4"
-GENERATOR = Path.home() / "Documents/GitHub/val-image-generator"
-REPO = Path(__file__).resolve().parents[1]
-OUTPUT = REPO / "captures/postgame"
+GENERATOR = project.POSTGAME_GENERATOR
+REPO = project.REPO
+OUTPUT = project.POSTGAME_OUTPUT
 REGIONS = ("na", "eu", "latam", "br", "ap", "kr")
 
 
@@ -221,6 +222,21 @@ def watch(args, roster, key):
     return wait_for_stats(path, key, roster, args.map, score, armed_at, seen, args.wait)
 
 
+def replace_file(source, target, attempts=40):
+    """Replace target, retrying while Windows reports it open elsewhere.
+
+    The overlay server may be streaming latest.png to vMix; Windows refuses
+    to replace a file another process has open.
+    """
+    for attempt in range(attempts):
+        try:
+            return source.replace(target)
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(0.05)
+
+
 def publish_latest(archive):
     latest = archive.with_name("latest.png")
     pending = None
@@ -229,15 +245,15 @@ def publish_latest(archive):
             pending = Path(temp.name)
             with archive.open("rb") as source:
                 copyfileobj(source, temp)
-        pending.replace(latest)
+        replace_file(pending, latest)
     finally:
         if pending is not None:
             pending.unlink(missing_ok=True)
 
 
 def spectra_team_names(group):
-    frontend = REPO / "work/Spectra-Frontend-VAL26"
-    dist = Path(os.environ.get("SPECTRA_FRONTEND_DIST") or frontend / "dist/spectra-frontend/browser")
+    frontend = project.FRONTEND_CHECKOUT
+    dist = Path(os.environ.get("SPECTRA_FRONTEND_DIST") or project.FRONTEND_DIST)
     config = dist / "assets/config/config.json"
     result = subprocess.run(
         ["node", str(REPO / "reader/spectra_team_names.cjs"), str(frontend), str(config), group],
@@ -329,7 +345,7 @@ def render(match, roster, generator, output_dir, *, replace=False, team_names=No
         pending = Path(temp.name)
     try:
         builder.img.save(pending, format="PNG")
-        pending.replace(target)
+        replace_file(pending, target)
     finally:
         pending.unlink(missing_ok=True)
     publish_latest(target)
@@ -338,7 +354,7 @@ def render(match, roster, generator, output_dir, *, replace=False, team_names=No
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--roster", type=Path, default=REPO / "roster.local.json")
+    parser.add_argument("--roster", type=Path, default=project.ROSTER)
     parser.add_argument("--generator", type=Path, default=GENERATOR)
     parser.add_argument("--output-dir", type=Path, default=OUTPUT)
     source = parser.add_mutually_exclusive_group(required=True)

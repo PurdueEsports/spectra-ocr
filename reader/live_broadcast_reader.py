@@ -8,13 +8,17 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import sys
 import time
 
 import cv2
 import numpy as np
 
-from extract_broadcast_frame import FORMATS, PURDUE_CLOCK_1440P, REFERENCE, extract, match_icon, template_masks
+from agent_select import PortraitCache, PortraitMatcher
+from extract_broadcast_frame import (FORMATS, PURDUE_CLOCK_1440P, REFERENCE, carrier_icon, extract, match_icon,
+                                     red_icon, spike_mask, template_masks)
+import project
 from windows_capture import DesktopCapture, dxcam_module
 
 
@@ -153,14 +157,7 @@ class PersistentOCR:
 
 class FastEvents:
     def __init__(self, spike_path, weapons, layout="broadcast"):
-        source = cv2.imread(str(spike_path), cv2.IMREAD_COLOR)
-        if source is None:
-            raise ValueError(f"Cannot read planted-spike template: {spike_path}")
-        mask = self.red(source).astype(np.uint8)
-        x, y, width, height = cv2.boundingRect(mask)
-        if not width or not height:
-            raise ValueError("Planted-spike template must contain the red icon")
-        self.spike = mask[y:y + height, x:x + width].astype(np.float32)
+        self.spike = spike_mask(spike_path)
         self.weapons = weapons
         self.feed_weapons = {name: cv2.flip(mask, 1) for name, mask in weapons.items()}
         self.spike_seen = 0
@@ -172,13 +169,7 @@ class FastEvents:
         self.feed_tracks = []
         self.frame_index = 0
 
-    @staticmethod
-    def red(image):
-        b, g, r = cv2.split(image.astype(np.int16))
-        # The planted icon is saturated red (r - g above 130). Warm walls such
-        # as Summit's tan plaster reach r - g 44 and r - b 72, and the earlier
-        # 30/25 cutoffs flooded the timer crop on those backgrounds.
-        return (r - g > 70) & (r - b > 60) & (r > 105)
+    red = staticmethod(red_icon)
 
     @staticmethod
     def feed_rows(frame):
@@ -352,6 +343,14 @@ class HudHealthBars:
     """Measure visible bar fill in the standard observer HUD at fixed slots."""
 
     CENTERS = ((467, 534, 601, 667, 733), (1189, 1256, 1323, 1390, 1457))
+    # The bar spans y 76-81 at 1080p. scan() resamples y 72-94 into 22 rows.
+    TOP, BOTTOM = 72, 94
+    # Remaining HP is white (about 250) or red when low. Lost HP leaves a light
+    # grey track (about 209) to the right, so white must clear this threshold.
+    WHITE = 225
+    # Full white fills measure 35-38 px (calibrated on full-HP frames), so
+    # 36 px counts as 100% when no track is visible.
+    FULL_WIDTH = 36
 
     def __init__(self):
         self.next_read = 0.0
@@ -362,24 +361,37 @@ class HudHealthBars:
     def fill(band, x):
         # Compare the thin HUD stroke with the scene immediately below it.
         # Do not infer death from a missing or unreadable stroke.
-        strip = band[3:8, x - 23:x + 23].astype(np.int16)
-        background = band[10:15, x - 23:x + 23].astype(np.int16)
+        strip = band[4:10, x - 23:x + 23].astype(np.int16)
+        background = band[14:19, x - 23:x + 23].astype(np.int16)
         b, g, r = cv2.split(strip)
-        foreground = ((strip.min(axis=2) > 175)
-                      & (strip.max(axis=2) - strip.min(axis=2) < 55))
+        low, high = strip.min(axis=2), strip.max(axis=2)
+        grey = high - low < 55
+        white = (low > HudHealthBars.WHITE) & grey
+        light = (low > 175) & grey
         critical = (r > 115) & (r - g > 44) & (r - b > 40)
         white_edges = strip.mean(axis=(0, 2)) - background.mean(axis=(0, 2)) > 20
         red_edges = ((r - g).mean(axis=0)
                      - (background[:, :, 2] - background[:, :, 1]).mean(axis=0) > 20)
-        mask = ((foreground.sum(axis=0) >= 3) & white_edges
+        fill = ((white.sum(axis=0) >= 3) & white_edges
                 | (critical.sum(axis=0) >= 3) & red_edges)
-        edges = np.flatnonzero(np.diff(np.r_[False, mask, False]))
-        # A genuine fill begins near the left edge of the slot.
-        runs = [right - left for left, right in zip(edges[::2], edges[1::2])
-                if left <= 11 and right - left >= 3]
-        if not runs:
+        bar = fill | (light.sum(axis=0) >= 3) & white_edges
+
+        def runs(mask):
+            edges = np.flatnonzero(np.diff(np.r_[False, mask, False]))
+            # A genuine bar begins near the left edge of the slot.
+            return [(left, right) for left, right in zip(edges[::2], edges[1::2])
+                    if left <= 11 and right - left >= 3]
+
+        fills = runs(fill)
+        if not fills:
             return None
-        return min(1.0, round(max(runs) / 40 * 10) / 10)
+        left, right = max(fills, key=lambda run: run[1] - run[0])
+        width = right - left
+        # Measure against the whole bar when the grey track shows after the fill.
+        track = [run for run in runs(bar) if run[0] <= left and run[1] >= right]
+        full = track[0][1] - track[0][0] if track and track[0][1] - right >= 3 else None
+        fraction = width / full if full else width / HudHealthBars.FULL_WIDTH
+        return min(1.0, round(fraction * 10) / 10)
 
     def scan(self, frame, timestamp):
         if timestamp + 1e-8 < self.next_read:
@@ -390,8 +402,8 @@ class HudHealthBars:
             return None
         sx, sy = width / 1920, height / 1080
         # Only resample the thin band needed by the detector.
-        band = frame[round(76 * sy):round(94 * sy)]
-        normalized = cv2.resize(band, (1920, 18))
+        band = frame[round(self.TOP * sy):round(self.BOTTOM * sy)]
+        normalized = cv2.resize(band, (1920, self.BOTTOM - self.TOP))
         estimate = [self.fill(normalized, x) for side in self.CENTERS for x in side]
         if self.pending is None:
             self.pending = estimate
@@ -409,6 +421,12 @@ class HudHealthBars:
 class RoundWinDetector:
     """Confirm a one-point increase against an established top-HUD score."""
 
+    # Any other change (a jump, a drop, or both sides moving) is impossible in
+    # play and must hold this long. A 5 misread as 9 for a few frames once
+    # published 4 -> 9, and the overlay, which never lowers a score, then
+    # rejected every later round win. Seeks and reader restarts still resync.
+    JUMP_HOLD = 2.0
+
     def __init__(self, ocr, interval=.05):
         self.ocr = ocr
         self.interval = interval
@@ -416,6 +434,10 @@ class RoundWinDetector:
         self.score = None
         self.pending = None
         self.hits = 0
+        # Latest readable score and when it first appeared. Unreadable reads
+        # don't restart it; a different readable score does.
+        self.seen = None
+        self.seen_since = 0.0
 
     def scan(self, frame, timestamp):
         if timestamp + 1e-8 < self.next_read:
@@ -433,6 +455,8 @@ class RoundWinDetector:
             self.pending, self.hits = None, 0
             return None
         candidate = tuple(r["value"] for r in readings)
+        if self.seen != candidate:
+            self.seen, self.seen_since = candidate, timestamp
         if self.pending == candidate:
             self.hits += 1
         else:
@@ -442,8 +466,10 @@ class RoundWinDetector:
         previous = self.score
         if previous == candidate:
             return None
-        self.score = candidate
         delta = tuple(current - old for current, old in zip(candidate, previous)) if previous else ()
+        if previous and delta not in ((1, 0), (0, 1)) and timestamp - self.seen_since < self.JUMP_HOLD:
+            return None
+        self.score = candidate
         if delta not in ((1, 0), (0, 1)):
             # Publish a stable baseline after startup or a score jump. It
             # can bring a resumed overlay up to date without inventing a winner.
@@ -452,6 +478,126 @@ class RoundWinDetector:
                 "winner_display_side": "left" if delta[0] else "right",
                 "previous_score": list(previous), "score": list(candidate),
                 "completed_round": sum(candidate)}
+
+
+class SpikeCarrierDetector:
+    """Confirm which top-HUD slot shows the white spike-carrier icon.
+
+    The icon sits below the carrier's portrait and health bar. It is gone
+    while the spike is dropped or planted and after the carrier dies.
+    """
+
+    UNSET = object()
+
+    def __init__(self, spike, interval=.2, confirmations=3):
+        self.spike = spike
+        self.interval = interval
+        self.confirmations = confirmations
+        self.next_read = 0.0
+        self.pending = self.UNSET
+        self.hits = 0
+        self.confirmed = self.UNSET
+
+    def read(self, frame):
+        """The carrier's slot index (0-9), None for no carrier, or UNSET when unclear."""
+        height, width = frame.shape[:2]
+        # The icon spans y 93-125 at 1080p, centred on the health-bar slots.
+        band = cv2.resize(frame[round(88 * height / 1080):round(132 * height / 1080)], (1920, 44))
+        icons = [carrier_icon(band[:, x - 26:x + 26].min(axis=2) > 170, range(30, 44, 2), self.spike)
+                 for side in HudHealthBars.CENTERS for x in side]
+        if any(icon["value"] is None for icon in icons):
+            return self.UNSET, icons
+        carriers = [index for index, icon in enumerate(icons) if icon["value"]]
+        if len(carriers) > 1:
+            return self.UNSET, icons
+        return (carriers[0] if carriers else None), icons
+
+    def scan(self, frame, timestamp):
+        if timestamp + 1e-8 < self.next_read:
+            return None
+        self.next_read = timestamp + self.interval
+        state, icons = self.read(frame)
+        if state is self.UNSET:
+            self.pending, self.hits = self.UNSET, 0
+            return None
+        if state == self.pending:
+            self.hits += 1
+        else:
+            self.pending, self.hits = state, 1
+        if self.hits < self.confirmations or state == self.confirmed:
+            return None
+        self.confirmed = state
+        if state is None:
+            return {"type": "spike_carrier", "display_side": None, "slot": None}
+        return {"type": "spike_carrier", "display_side": "left" if state < 5 else "right",
+                "slot": state % 5 + 1, "similarity": icons[state]["similarity"]}
+
+
+class HudDeathDetector:
+    """Confirm which top-HUD portraits show a dead player.
+
+    A dead player's portrait becomes a flat silhouette tinted with the team's
+    side colour, so it is positive evidence of death, unlike a missing health
+    bar. Portraits that are neither flat nor detailed stay unknown.
+    """
+
+    # Portraits span y 26-70 at 1080p, centred on the health-bar slots.
+    TOP, BOTTOM, HALF_WIDTH = 26, 70, 22
+    # Grey-level spread: dead silhouettes measure 7-9 and live portraits 39-63
+    # (calibrated on 1080p and upscaled 1024x576 frames).
+    DEAD_SPREAD, ALIVE_SPREAD = 16, 28
+
+    def __init__(self, interval=.2, confirmations=3):
+        self.interval = interval
+        self.confirmations = confirmations
+        self.next_read = 0.0
+        self.pending = [None] * 10
+        self.hits = [0] * 10
+        self.confirmed = [None] * 10
+
+    @classmethod
+    def read(cls, frame):
+        """Per slot: True alive, False dead, None unclear."""
+        height, width = frame.shape[:2]
+        if width / height < 1.74 or width / height > 1.81:
+            return [None] * 10
+        band = cv2.resize(frame[round(cls.TOP * height / 1080):round(cls.BOTTOM * height / 1080)],
+                          (1920, cls.BOTTOM - cls.TOP), interpolation=cv2.INTER_AREA)
+        states = []
+        for side in HudHealthBars.CENTERS:
+            for x in side:
+                crop = band[:, x - cls.HALF_WIDTH:x + cls.HALF_WIDTH]
+                spread = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY).std()
+                hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+                # A silhouette is bright and tinted; a black or white flat
+                # frame (a fade, a menu) is not.
+                tinted = 90 <= hsv[..., 2].mean() <= 220 and hsv[..., 1].mean() >= 25
+                states.append(False if spread < cls.DEAD_SPREAD and tinted
+                              else True if spread > cls.ALIVE_SPREAD else None)
+        # A round ends before both teams are eliminated.
+        if all(state is False for state in states):
+            return [None] * 10
+        return states
+
+    def scan(self, frame, timestamp):
+        if timestamp + 1e-8 < self.next_read:
+            return None
+        self.next_read = timestamp + self.interval
+        changed = False
+        for slot, state in enumerate(self.read(frame)):
+            if state is None:
+                self.pending[slot], self.hits[slot] = None, 0
+                continue
+            if state == self.pending[slot]:
+                self.hits[slot] += 1
+            else:
+                self.pending[slot], self.hits[slot] = state, 1
+            if self.hits[slot] >= self.confirmations and state != self.confirmed[slot]:
+                self.confirmed[slot] = state
+                changed = True
+        if not changed:
+            return None
+        return {"type": "hud_alive", "left": self.confirmed[:5], "right": self.confirmed[5:]}
 
 
 class HudClockDetector:
@@ -518,8 +664,10 @@ def main():
     parser.add_argument("--capture-fps", type=int, default=60, help="Windows desktop capture polling rate")
     parser.add_argument("--list-displays", action="store_true", help="List Windows DXcam adapters and displays")
     parser.add_argument("--check-capture", action="store_true", help="Report the selected Windows display's frame dimensions")
-    parser.add_argument("--assets", type=Path)
-    parser.add_argument("--spike-template", type=Path)
+    parser.add_argument("--assets", type=Path, default=project.ASSETS,
+                        help="VAL26 public/assets directory (default: the checkout from spectra.py setup)")
+    parser.add_argument("--spike-template", type=Path, default=project.SPIKE_TEMPLATE,
+                        help="Planted-spike icon (default: the bundled template)")
     parser.add_argument("--layout", choices=("broadcast", "purdue"), default="purdue")
     parser.add_argument("--events-only", action="store_true", help="Skip scoreboard OCR")
     parser.add_argument("--scoreboard-hz", type=float, default=4)
@@ -545,11 +693,18 @@ def main():
         parser.error("Desktop capture requires nonnegative adapter and display indexes and a positive FPS")
     if args.check_capture and args.desktop is None:
         parser.error("--check-capture requires --desktop")
-    if not args.check_capture and (args.assets is None or args.spike_template is None):
-        parser.error("--assets and --spike-template are required to read gameplay")
+    if not args.check_capture and not args.assets.is_dir():
+        parser.error(f"Cannot find the VAL26 assets at {args.assets}. Run `python spectra.py setup` or pass --assets")
+    if not args.check_capture and not args.spike_template.is_file():
+        parser.error(f"Cannot find the spike template at {args.spike_template}")
     if args.scoreboard_hz <= 0:
         parser.error("--scoreboard-hz must be positive")
 
+    # The panel stops the reader with CTRL_BREAK on Windows and SIGTERM
+    # elsewhere. Treat either like Ctrl+C so the capture and OCR are released.
+    stop_signal = getattr(signal, "SIGBREAK", None) if os.name == "nt" else signal.SIGTERM
+    if stop_signal is not None:
+        signal.signal(stop_signal, signal.default_int_handler)
     reader = event_ocr = capture = None
     try:
         if args.desktop is not None:
@@ -581,6 +736,7 @@ def main():
             parser.error(f"No weapon templates found under {args.assets / 'weapons'}")
         fast = FastEvents(args.spike_template, templates[0], args.layout)
         detector = PurdueBoardDetector() if args.layout == "purdue" and not args.events_only else None
+        portraits = PortraitCache(PortraitMatcher(args.assets)) if detector else None
         if not args.events_only:
             reader = PersistentOCR(args.tesseract_library, args.tessdata, args.language)
         read_hud_clock = args.layout == "purdue" and (not args.events_only or args.round_wins)
@@ -589,10 +745,14 @@ def main():
         rounds = RoundWinDetector(event_ocr) if args.round_wins else None
         clock = HudClockDetector(event_ocr) if read_hud_clock else None
         health = HudHealthBars() if args.health_bars else None
+        carrier = SpikeCarrierDetector(fast.spike) if args.layout == "purdue" else None
+        deaths = HudDeathDetector() if args.layout == "purdue" else None
         read_frames(args, capture, is_live, fps, reader, event_ocr, rounds, clock, health, fast, detector, templates,
-                    time_origin=args.time_origin)
+                    time_origin=args.time_origin, portraits=portraits, carrier=carrier, deaths=deaths)
     except (RuntimeError, OSError, IndexError, ValueError) as error:
         parser.error(str(error))
+    except KeyboardInterrupt:
+        print("Reader stopped.", file=sys.stderr)
     finally:
         if capture is not None:
             capture.release()
@@ -603,16 +763,19 @@ def main():
 
 
 def read_frames(args, capture, is_live, fps, reader, event_ocr, rounds, clock, health, fast, detector, templates,
-                time_origin=None):
+                time_origin=None, portraits=None, carrier=None, deaths=None):
     started = time.monotonic() if time_origin is None else time_origin
     next_board = 0.0
     frame_number = 0
     def run_scoreboard(frame, timestamp, offset):
-        before = reader.calls, reader.cache_hits
-        state = extract(frame, args.assets, args.layout, reader, templates, offset)
-        return {"type": "scoreboard", "time": timestamp, "data": state,
-                "ocr_calls": reader.calls - before[0],
-                "ocr_cache_hits": reader.cache_hits - before[1]}
+        before = reader.calls, reader.cache_hits, portraits.matches if portraits else 0
+        state = extract(frame, args.assets, args.layout, reader, templates, offset, portraits)
+        result = {"type": "scoreboard", "time": timestamp, "data": state,
+                  "ocr_calls": reader.calls - before[0],
+                  "ocr_cache_hits": reader.cache_hits - before[1]}
+        if portraits:
+            result["portrait_matches"] = portraits.matches - before[2]
+        return result
 
     pending = None
     board_visible = None
@@ -652,6 +815,14 @@ def read_frames(args, capture, is_live, fps, reader, event_ocr, rounds, clock, h
                     print(json.dumps(result), flush=True)
             if health is not None:
                 result = health.scan(frame, timestamp)
+                if result is not None:
+                    print(json.dumps({"time": timestamp, **result}), flush=True)
+            if carrier is not None:
+                result = carrier.scan(frame, timestamp)
+                if result is not None:
+                    print(json.dumps({"time": timestamp, **result}), flush=True)
+            if deaths is not None:
+                result = deaths.scan(frame, timestamp)
                 if result is not None:
                     print(json.dumps({"time": timestamp, **result}), flush=True)
             if args.events_only:
