@@ -12,7 +12,7 @@ flowchart LR
     Capture["Observer capture or video"] --> Reader["OpenCV and Tesseract reader"]
     Reader -->|"JSONL on stdout"| Feed["Operator panel LiveFeed"]
     Roster["Manual or reviewed roster"] --> Feed
-    Feed --> Relay["Loopback SSE relay :8765"]
+    Feed --> Relay["SSE relay :8765"]
     Feed --> Server["LAN overlay server :8080"]
     Server -->|"Overlay files and /events"| Merge["VAL26 ObserverReaderState"]
     Spectra["Spectra Client and Server"] -->|"Teams, branding, and series state"| Merge
@@ -24,7 +24,8 @@ flowchart LR
 | --- | --- |
 | [`reader/live_broadcast_reader.py`](../reader/live_broadcast_reader.py) | Capture loop, scoreboard scheduling, persistent OCR, and time-sensitive event detectors |
 | [`reader/extract_broadcast_frame.py`](../reader/extract_broadcast_frame.py) | Crop coordinates, field formats, weapon and armor masks, and round-history icons |
-| [`reader/agent_select.py`](../reader/agent_select.py) | Offline agent-select portrait and player-label matching for roster preparation |
+| [`reader/agent_select.py`](../reader/agent_select.py) | Agent-select portrait and player-label matching for roster preparation, and the `PortraitCache` used for Tab-row agents |
+| [`reader/hud_roster.py`](../reader/hud_roster.py) | In-game roster recovery from the top-bar portraits and the Tab scoreboard |
 | [`reader/reader_relay.py`](../reader/reader_relay.py) | Roster validation, the `LiveFeed` cache and fan-out, timed replay via Server-Sent Events, and the standalone relay CLI |
 | [`reader/overlay_server.py`](../reader/overlay_server.py) | LAN server for vMix: the built overlay with SPA fallback, `/events` from the feed, and `/postgame` |
 | [`reader/operator_panel.py`](../reader/operator_panel.py) | Local browser controls, the reader subprocess, the in-process relay and overlay server, diagnostics, and roster review |
@@ -32,7 +33,7 @@ flowchart LR
 | [`spectra.py`](../spectra.py) | Launcher: setup, start, doctor, demo, replay and test |
 | [`integrations/val26/observer-reader.patch`](../integrations/val26/observer-reader.patch) | Frontend subscription, state merge, and display changes |
 | [`demo/server.cjs`](../demo/server.cjs) | Mock Spectra Socket.IO server, timed reader events or a forwarded live relay, and demo HTTP routes |
-| [`tests/`](../tests) | Standard-library `unittest` suite for the relay, overlay server, panel and launcher helpers |
+| [`tests/`](../tests) | Standard-library `unittest` suite for the HUD detectors, relay, overlay server, panel and launcher helpers |
 
 ### Processes and ports
 
@@ -40,9 +41,19 @@ flowchart LR
 
 | Server | Default bind | Purpose |
 | --- | --- | --- |
-| Panel UI | `127.0.0.1:8766` | Operator controls. It's loopback only. |
-| Relay | `127.0.0.1:8765` | The same SSE stream as the standalone relay, for Caddy, the demo and `curl`. |
-| Overlay server | LAN IP from settings (`127.0.0.1` when blank), port 8080 | Serves vMix the built overlay, `/events`, `/postgame` and `/postgame/latest.png`. |
+| Panel UI | `0.0.0.0:8766` | Operator controls. Any host can operate the reader; only this PC can change paths and server settings. |
+| Relay | `0.0.0.0:8765` | The same SSE stream as the standalone relay, for the demo's `--relay-port`, post-game lookups and `curl`. |
+| Overlay server | LAN IP from settings (every interface when blank), port 8080 | Serves vMix the built overlay, `/events`, `/postgame` and `/postgame/latest.png`. |
+
+Every server listens on all IPv4 interfaces by default (`project.BIND_HOST`).
+The panel has no login. Any host that can reach port 8766 can start and stop
+the reader, set the current map, prepare the roster, run the setup check and
+change general settings. Settings in `LOCAL_SETTINGS` (file and program paths,
+the replay video, ports and the LAN IP) can only be changed from a loopback
+client, judged by the connection's address rather than its headers. Other
+hosts see those fields as read-only and get a 403 if they submit a change. The
+panel also rejects a POST whose `Origin` doesn't match its `Host`, so another
+website open in an operator's browser can't drive it.
 
 The reader runs as a subprocess. The panel reads the reader's stdout into a
 `LiveFeed`, so the relay and the overlay server share one cache and history. The
@@ -51,7 +62,7 @@ and held state reach the overlay while no reader runs.
 
 All three servers use `ExclusiveServer`. On Windows it sets
 `SO_EXCLUSIVEADDRUSE`, because plain `SO_REUSEADDR` there would let a second
-panel or Caddy share a port without an error. A port conflict is reported in
+panel or another server share a port without an error. A port conflict is reported in
 the panel and in `doctor`.
 
 Setup writes `spectra-ocr-build.json` next to the built overlay directory. The
@@ -91,6 +102,40 @@ The exported roster preserves player order, IDs, aliases, and starting sides.
 Verify in-game HUD order separately before using the roster, since the select
 slot order is specific to that screen. The matcher does not detect pick-lock
 status or modify the relay mid-map.
+
+### In-game roster
+
+If agent select was missed, the roster can be filled from a 16:9 in-game frame
+with Tab held. In the panel's **Roster** card, set **Screen** to **In game**.
+Then capture with the reader stopped, or load a screenshot while it runs.
+
+- **Agents.** They come from the ten top-bar portraits, which share their
+  centers with the HUD health bars. The result is in HUD order: left/right,
+  slots 1–5.
+- **Names.** They come from the Tab board, located with `PurdueBoardDetector`.
+  Each Tab row's portrait is matched against the agents of one HUD side, and
+  the best agent assignment joins the rows to HUD slots. The two Tab groups are
+  paired with HUD sides by the summed join score. Row tint breaks near-ties.
+  Tab sorts by score, so row order itself carries no meaning.
+- **Roster matching.** OCR'd names are matched against every roster player.
+  The roster team for each HUD side is chosen by majority vote. A single
+  unmatched slot gets the one remaining player of that team, reported as
+  `elimination`. Without a Tab board, names fall back to roster order.
+- **Starting side.** It is not inferred. In player POV, tint means ally or
+  enemy rather than attack or defense, so the operator confirms it in the
+  review.
+
+Saving writes the roster file and keeps the IDs and aliases of known players.
+New names get fresh IDs. If a reader is running, the panel applies the roster
+immediately: it sends a `roster` event to the overlay and updates the map key,
+so a restart still resumes the current map.
+
+```bash
+python reader/hud_roster.py captures/tab.png --roster roster.local.json
+```
+
+A read takes about 15 seconds. Names Tesseract can't read, such as Hangul,
+need typing in the review unless elimination resolves them.
 
 ## Capture and recognition
 
@@ -156,7 +201,21 @@ recorded timing.
 - **Health bars.** `--health-bars` samples each slot around 10 times per second
   and confirms a changed value across consecutive samples. It returns fill
   fractions in 10% steps. Missing or unreadable fill is `null` and supplies no
-  death information. Live snapshots omit the observed player's exact HP.
+  death information. Live snapshots omit the observed player's exact HP. The
+  bar spans y 76-81 at 1080p. Remaining HP is white (about 250), or red when
+  low; lost HP leaves a light grey track (about 209) to its right, so white
+  must clear `WHITE = 225`. When the track shows, the fill is measured against
+  the whole bar; otherwise against `FULL_WIDTH` (36 px, since full white fills
+  measure 35-38 px). A 1080p capture with Sage at 33 HP and Fade at 40 HP reads
+  0.3 and 0.4. Recalibrate from a frame where every player has full HP.
+- **Deaths.** On the Purdue layout `HudDeathDetector` checks each top-bar
+  portrait (y 26-70 at 1080p, 44 px wide) every 0.2 s. A dead player's portrait
+  is a flat silhouette in the team's side colour: grey-level spread 7-9 against
+  39-63 for live portraits on one 1080p frame and three 1024x576 frames.
+  Spread under 16 with a bright, tinted mean is dead, over 28 is alive, and
+  anything else, or all ten slots flat at once, is unknown. This catches
+  deaths the kill feed can't name, such as a Korean victim name that OCR reads
+  as "EHUGA". It hasn't been replayed against a recording yet.
 
 Fast events can arrive before a scoreboard snapshot taken at an earlier time.
 Preserve the frame timestamps as they pass between the reader, relay, and overlay.
@@ -164,25 +223,27 @@ Preserve the frame timestamps as they pass between the reader, relay, and overla
 ## Event contract
 
 The stream is one JSON object per line. The relay sends each object as one
-`data:` message on loopback `/events`. Live messages have a `type` and a
+`data:` message on `/events`. Live messages have a `type` and a
 capture-time `time` field in seconds. Relay-generated roster and reset messages
 can omit `time`.
 
 | Event | Payload and interpretation |
 | --- | --- |
-| `scoreboard` | `data.hud`, `data.players`, and `data.round_history_candidates`. Text cells carry `value`, OCR `votes`, and `review`. Icon cells carry `value`, similarity-ranked `candidates`, and `review`. Unresolved values can be `null`. |
+| `scoreboard` | `data.hud`, `data.players`, and `data.round_history_candidates`. Text cells carry `value`, OCR `votes`, and `review`. Icon cells carry `value`, similarity-ranked `candidates`, and `review`. `armor_icon` is `"None"` when the shield cell is blank (no shield), and `null` only when an icon is there but unmatched. On the Purdue layout each row also has an `agent` icon cell read from its portrait, and `portrait_matches` counts full portrait matches (cache misses) for that board. Each Purdue row also has a `spike` cell: `value` is `true` when the white spike icon sits left of the portrait, `false` when it clearly doesn't, and `null` when unclear, with its `similarity`. Unresolved values can be `null`. |
 | `scoreboard_visibility` | Boolean `visible`. Useful for checking Tab detection independently of the frontend's buy/combat phase. |
 | `round_clock` | Confirmed Purdue top-HUD countdown in whole `seconds`, or `null` when the clock becomes unreadable. Captured independently of Tab. |
 | `round_won` | `previous_score` and `score` in HUD left/right order, `winner_display_side`, `completed_round`, and `source: "hud_score"`. This event contains the winning display side. The win reason can come later from the scoreboard. |
-| `hud_score` | Confirmed `score` in HUD left/right order on startup or after a score jump, with current planted-spike evidence. No winner is inferred. |
+| `hud_score` | Confirmed `score` in HUD left/right order on startup or after a score jump, with current planted-spike evidence. No winner is inferred. Once a score is established, any change other than one point on one side must read the same for 2 s (`RoundWinDetector.JUMP_HOLD`); unreadable frames don't restart that wait. This stops a brief misread such as 4 → 9 from reaching the overlay, which never lowers a score. |
 | `spike_planted`, `planted_indicator_cleared` | Planted icon appearance and clearance. Clearance can be caused by a confirmed round win or the icon remaining absent. Use round-history evidence to distinguish a detonation from a defuse. |
+| `spike_carrier` | Purdue top bar. `display_side` and `slot` (1-5, HUD order) of the slot with the white spike icon below its health bar, plus `similarity`; both `null` once no slot shows it (dropped, planted, or carrier dead). Sent on each change after three agreeing reads 0.2 s apart. Two icons or bright scenery that floods a slot count as unclear and keep the last state. The overlay maps the slot through the roster and shows the carrier only while that team attacks, the player is alive, and the spike isn't planted. Without these events it falls back to the Tab rows' `spike` cells. |
 | `kill_feed_candidate` | Candidate weapon match. Purdue provides a slot, killer color, and victim crop; `--kill-names` can add `victim` and `victim_review`. A candidate may still lack a roster match. |
+| `hud_alive` | Purdue top bar. `left` and `right`, five slots each in HUD order: `true` for a detailed portrait, `false` for a dead player's flat team-tinted silhouette, `null` until a slot has been confirmed. Sent on each change after three agreeing reads 0.2 s apart. The overlay maps slots through the roster and applies only `true`/`false`, so a revive clears a death and the kill feed still greys players out first. |
 | `approximate_health` | `left` and `right`, five slots each. Values are fractions from 0 to 1 or `null`. |
 | `reader_reset`, `roster` | Clears reader state or provides stable numeric IDs, names, agent asset keys, and the initial attacker team. See the [example roster](../examples/roster.json). |
 | `current_map` | Operator-selected current map asset name, or `map: null` to use the Spectra value. Independent of capture timestamps and gameplay resets. |
 
 In live mode the relay caches the latest board snapshot, HUD clock and score,
-HP state, round win, and spike state for new subscribers. It sends a reset and optional roster on
+HP state, round win, spike carrier, top-bar alive state, and spike state for new subscribers. It sends a reset and optional roster on
 connection. Reconnects don't replay the full kill history. End of stdin resets
 the live feed. Replay mode starts each client at the beginning of the requested
 file or clip and schedules events by their capture times.
@@ -205,8 +266,20 @@ roster it sends after each reset. VAL26 applies it to the match's
 map list, logos, and series score still come from the production feed.
 
 - **Roster mapping.** The local roster lists teams and players in HUD order.
-  Health uses those slots. Scoreboard rows can reorder and are joined by a
-  unique normalized name or alias instead. The frontend can match names to
+  Health uses those slots. Scoreboard rows can reorder, so each row is joined
+  separately from its name text:
+  - first by a unique normalized name or alias;
+  - otherwise within its board half's team (the majority of that half's name
+    matches, else the opposite of the other half, else its side) by the row's
+    portrait agent, which must score at least 0.64 and lead the next open
+    player by 0.075;
+  - otherwise by elimination when one row and one player remain.
+
+  A row matched without its name keeps its stats but not its OCR name, so a
+  Korean or unreadable name no longer drops kills, ult or credits. Portrait
+  matching needs correct roster agents. The reader caches portraits by a
+  16×16 thumbnail and confirms each cache hit against the cached agent, so
+  only new portraits pay for a full match. The frontend can match names to
   existing Spectra players, but needs the ordered roster to attach health to
   HUD slots. No automatic Riot roster lookup is implemented.
 - **Player cards.** The adapter retains prior values when new OCR cells are
@@ -223,7 +296,8 @@ map list, logos, and series score still come from the production feed.
   one minute switches the overlay from buy to combat even with Tab closed.
   A short clock cannot switch active combat back to buy. After a confirmed
   round end, a fresh countdown can start the next buy phase. Scoreboard clock
-  samples remain a fallback for older readers and the fixed broadcast layout.
+  samples remain a fallback for the fixed broadcast layout, which has no
+  separate clock detector.
   The replay viewer can omit the clock entirely.
 - **Rounds and history.** The frontend rejects scoreboard snapshots captured
   before a confirmed round win and ignores repeated or older win events.
@@ -239,7 +313,10 @@ map list, logos, and series score still come from the production feed.
   mask and blanked every attacker win. On a
   WebP second-half screenshot it resolved 15 of 16 rounds correctly and left
   one unresolved. The frontend shows the readable outcomes and leaves an
-  unresolved slot blank until a later Tab read fills it. The
+  unresolved slot blank until a later Tab read fills it. The round graph also
+  needs a slot for every round it draws, so the overlay pads the record with
+  `upcoming` rounds: through 12, through 24 after round 12, and in overtime
+  pairs. The current round's slot carries the yellow highlight. The
   overlay colours every past round by each team's current side, as the
   in-game board does, so the whole graph flips at halftime. The current side
   comes from the roster's starting attacker and the round number, with
@@ -284,6 +361,12 @@ runs.
 python spectra.py replay recordings/clip.mp4 --out before.jsonl
 python spectra.py replay recordings/clip.mp4 --out after.jsonl
 ```
+
+The operator panel saves every reader session under
+`captures/operator/sessions/<start time>/`. `events.jsonl` is the reader's
+stdout, which `reader_relay.py --replay` can serve. `session.log` holds reader
+stderr and operator actions with timestamps. `session.json` and `roster.json`
+record the command, settings and roster that the session used.
 
 ### Calibration cases
 

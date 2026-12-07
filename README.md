@@ -3,8 +3,9 @@
 Spectra OCR reads the VALORANT observer HUD and scoreboard from the screen and
 sends the live gameplay data to a patched Spectra VAL26 overlay in vMix. Spectra
 still supplies team graphics, vetoes, series maps and the series score. The
-reader adds round state, kills, spike plants, round wins, approximate HP, guns,
-ult charge, credits and K/D/A.
+reader adds round state, kills, deaths, spike plants and the spike carrier,
+round wins and the round graph, approximate HP, guns, shields, ult charge,
+credits and K/D/A.
 
 **VAL26 modification notice.** This repository distributes a patch that modifies
 Spectra Frontend VAL26 so it can receive reader events and show approximate HP.
@@ -41,10 +42,13 @@ You can rerun setup at any time. It skips work that is already done.
 
 To start a show, double-click **Start Spectra OCR.cmd**, or run
 `.venv\Scripts\python.exe spectra.py start`. The operator panel opens at
-http://127.0.0.1:8766/. From there you can:
+http://127.0.0.1:8766/. Other PCs on the network can open it too, at the address
+the console prints. They can operate the reader, but paths and server settings
+can only be changed on the reader PC. From there you can:
 
 - set up capture and Tesseract;
-- prepare the roster from an agent-select screenshot;
+- prepare the roster from an agent-select screenshot, or mid-map from the Tab
+  board and top bar;
 - start and stop the reader for each map;
 - copy the vMix browser input URLs.
 
@@ -72,9 +76,9 @@ flowchart LR
     game["VALORANT observer display"] --> reader["Reader (subprocess)"]
     subgraph panel["Operator panel process"]
         feed["Event feed"]
-        relay["Relay 127.0.0.1:8765"]
-        overlay["Overlay server LAN:8080"]
-        ui["Panel UI 127.0.0.1:8766"]
+        relay["Relay :8765"]
+        overlay["Overlay server :8080"]
+        ui["Panel UI :8766"]
     end
     reader -- "NDJSON on stdout" --> feed
     feed --> relay
@@ -84,22 +88,20 @@ flowchart LR
 ```
 
 The panel serves the built overlay, the reader's event stream and the post-game
-page from a single LAN port, so vMix needs no separate web server. The
-[Caddyfile](deploy/windows/Caddyfile) and the headless
-[start-reader.ps1](deploy/windows/start-reader.ps1) remain as fallbacks. The
+page from a single LAN port, so vMix needs no separate web server. The relay
+port carries the same stream for `curl`, the demo and post-game lookups. The
 [engineering guide](docs/architecture.md) covers the event contract and the
 detectors.
 
 | Path | Purpose |
 | --- | --- |
 | `spectra.py` | Launcher for setup, the panel, the demo, replays and tests |
-| `reader/` | Reader, operator panel, relay, overlay server, still-frame and agent-select tools, and the post-game renderer |
+| `reader/` | Reader, operator panel, relay, overlay server, post-game page and renderer, and still-frame and agent-select tools |
 | `reader/project.py` | Shared default paths, ports and the pinned VAL26 commit |
 | `integrations/val26/` | Patch for the VAL26 frontend fork |
 | `demo/` | Mock Spectra server with synthetic events |
-| `deploy/windows/` | Headless launcher, Caddy fallback and the post-game page |
 | `examples/` | Sample roster |
-| `tests/` | Relay, overlay server, panel and project tests |
+| `tests/` | Detector, relay, overlay server, panel and project tests |
 | `docs/` | [Show-day guide](docs/windows-vmix.md), [engineering guide](docs/architecture.md) and [roadmap](docs/roadmap.md) |
 
 Local files stay out of Git:
@@ -128,8 +130,9 @@ To watch a replay in the overlay:
 2. Run `python3 spectra.py demo --relay-port 8765` in another.
 3. Open http://127.0.0.1:48765/overlay?groupCode=DEMO&reader=%2Fevents.
 
-The demo uses fictional teams and players. Set `SPECTRA_LAN_IP` to make it
-reachable from other devices.
+The demo uses fictional teams and players. It listens on every interface, so
+other devices can open it at this PC's address. Set `SPECTRA_LAN_IP` to listen
+on one address only.
 
 The panel also runs off Windows. Enter a path in **Replay video** to process a
 recording instead of capturing the desktop.
@@ -146,7 +149,13 @@ Scoreboard layouts and the top HUD are calibrated to recorded observer frames at
 - kills, spike plants and round wins;
 - approximate HP.
 
-The roster is entered by hand, or filled from an agent-select screenshot.
+Partial HP, shields, the spike carrier and top-bar deaths are calibrated on
+screenshots only and still need a replay check.
+
+The roster is entered by hand, or filled from an agent-select or in-game Tab
+screenshot. Tab rows whose names OCR can't read, such as Korean names, are
+placed by their portrait agent. The kill feed can't read those names either,
+so their deaths come from the top-bar portraits.
 Buy/combat inference, roster matching and round history still need validation
 over a full live map. Open items are in the [roadmap](docs/roadmap.md).
 
