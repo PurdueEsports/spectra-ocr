@@ -107,10 +107,10 @@ class PersistentOCR:
                 "review": True, "hud_candidate": hud["value"], "board_candidate": board["value"]}
 
     def read(self, key, crop, field):
-        if key == "kill_victim":
-            # Victim names are white on a red or teal banner. Teal converts
+        if key in ("kill_victim", "kill_attacker"):
+            # Kill-feed names are white on a red or teal banner. Teal converts
             # to gray ~154, above the 145 name threshold, so the whole banner
-            # read as ink and defender deaths never resolved. The darkest
+            # read as ink and defender names never resolved. The darkest
             # channel keeps white text near 255 and either banner below ~100.
             gray = crop.min(axis=2)
         else:
@@ -282,14 +282,48 @@ class FastEvents:
             if track["emitted"] or track["hits"] < 4:
                 continue
             white = row[:, max(0, split - 165):split - 4].min(axis=2) > 208
-            weapon = match_icon(white, self.feed_weapons, range(56, 148, 2), minimum=.68, margin=.035)
+            weapon = match_icon(white, self.feed_weapons, range(56, 148, 2), minimum=.68, margin=.035, locate=True)
+            weapon_box = weapon.pop("box", None)
             if not weapon["candidates"] or weapon["candidates"][0]["similarity"] < .60:
                 continue
             track["emitted"] = True
-            events.append({"type": "kill_feed_candidate", "slot": index + 1,
-                           "killer_color": "teal" if direction == 0 else "red",
-                           "victim_crop_1080p": [1400 + split + 8, 90 + center - 9, 1849, 90 + center + 10],
-                           "weapon": weapon})
+            event = {"type": "kill_feed_candidate", "slot": index + 1,
+                     "killer_color": "teal" if direction == 0 else "red",
+                     "victim_crop_1080p": [1400 + split + 8, 90 + center - 9, 1849, 90 + center + 10],
+                     "weapon": weapon}
+            weapon_left = 1400 + max(0, split - 165) + (weapon_box[0] if weapon_box else 0)
+            attacker_right = weapon_left - 6
+            strip_left = 1050
+            if attacker_right - strip_left >= 20:
+                strip = cv2.resize(
+                    frame[max(0, round((90 + center - 14) * height / 1080)):min(height, round((90 + center + 15) * height / 1080)),
+                          max(0, round(strip_left * width / 1920)):min(width, round(weapon_left * width / 1920))],
+                    (weapon_left - strip_left, 29),
+                )
+                sb, sg, sr = cv2.split(strip.astype(np.int16))
+                killer = (((sg - sr > 14) & (sb - sr > 7) & (sg > 105)) if direction == 0
+                          else ((sr - sg > 26) & (sr - sb > 16) & (sr > 115))).mean(axis=0)
+                killer_near = np.convolve(killer, np.ones(12) / 12, mode="same")
+                rel_right = attacker_right - strip_left
+                span_left = rel_right
+                floor_left = max(0, rel_right - 220)
+                while span_left > floor_left and killer_near[span_left - 1] > .27:
+                    span_left -= 1
+                if rel_right - span_left >= 12:
+                    glyph_cols = ((strip[5:24, span_left:rel_right].min(axis=2) > 175).sum(axis=0) >= 1) & (
+                        killer_near[span_left:rel_right] > .27
+                    )
+                    closed = cv2.morphologyEx(
+                        glyph_cols.astype(np.uint8)[None, :], cv2.MORPH_CLOSE, np.ones((1, 18), np.uint8)
+                    )[0] > 0
+                    edges = np.flatnonzero(np.diff(np.r_[False, closed, False]))
+                    if len(edges) >= 2:
+                        run_start, run_end = int(edges[-2]), int(edges[-1])
+                        crop_left = strip_left + span_left + max(0, run_start - 8)
+                        crop_right = strip_left + span_left + min(rel_right - span_left, run_end + 6)
+                        if crop_right - crop_left >= 12:
+                            event["attacker_crop_1080p"] = [crop_left, 90 + center - 9, crop_right, 90 + center + 10]
+            events.append(event)
         return events
 
     def scan(self, frame, timestamp=None):
@@ -787,16 +821,26 @@ def read_frames(args, capture, is_live, fps, reader, event_ocr, rounds, clock, h
             timestamp = time.monotonic() - started if is_live else frame_number / fps
             frame_number += 1
             for event in fast.scan(frame, timestamp):
-                box = event.get("victim_crop_1080p")
-                if args.kill_names and event_ocr is not None and box:
+                if args.kill_names and event_ocr is not None:
                     height, width = frame.shape[:2]
-                    left, top, right, bottom = (
-                        round(value * (width / 1920 if i % 2 == 0 else height / 1080))
-                        for i, value in enumerate(box)
-                    )
-                    result = event_ocr.read("kill_victim", frame[top:bottom, left:right], "name")
-                    if result["value"] is not None:
-                        event.update(victim=result["value"], victim_review=result["review"])
+                    for box_key, cache_key, value_key, review_key in (
+                        ("attacker_crop_1080p", "kill_attacker", "attacker", "attacker_review"),
+                        ("victim_crop_1080p", "kill_victim", "victim", "victim_review"),
+                    ):
+                        box = event.get(box_key)
+                        if not box:
+                            continue
+                        left, top, right, bottom = (
+                            round(value * (width / 1920 if i % 2 == 0 else height / 1080))
+                            for i, value in enumerate(box)
+                        )
+                        crop = frame[max(0, top):min(height, bottom), max(0, left):min(width, right)]
+                        if crop.shape[0] < 8 or crop.shape[1] < 12:
+                            continue
+                        result = event_ocr.read(cache_key, crop, "name")
+                        if result["value"] is not None:
+                            event[value_key] = result["value"]
+                            event[review_key] = result["review"]
                 print(json.dumps({"time": timestamp, **event}), flush=True)
             if rounds is not None:
                 result = rounds.scan(frame, timestamp)

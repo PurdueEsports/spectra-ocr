@@ -1,8 +1,8 @@
 diff --git a/README.md b/README.md
-index ab8fecd..9dc6e20 100644
+index ab8fecd..bdee69d 100644
 --- a/README.md
 +++ b/README.md
-@@ -64,3 +64,55 @@ After that you can start the frontend by running `docker compose up -d` and the
+@@ -64,3 +64,57 @@ After that you can start the frontend by running `docker compose up -d` and the
  # DISCLAIMER
  
  Spectra-Frontend isn't endorsed by Riot Games and doesn't reflect the views or opinions of Riot Games or anyone officially involved in producing or managing Riot Games properties. Riot Games, and all associated properties are trademarks or registered trademarks of Riot Games, Inc.
@@ -48,28 +48,54 @@ index ab8fecd..9dc6e20 100644
 +current-map score, recognized scoreboard rows, approximate health, spike state,
 +and round wins on that feed. The round graph shows known outcomes and leaves
 +unreadable rounds blank. Scoreboard history must fit the score and side
-+assignments. Recognized victim names can
-+mark a roster player dead.
++assignments. Recognized attacker and victim names update per-round kill tracking and mark
++victims dead.
 +Spend is the net credit drop from the first readable credit snapshot in that buy
 +phase. It includes refunds and cannot recover purchases made before that snapshot.
 +Unresolved kill candidates do not modify players. The Purdue reader supplies
 +clock samples with Tab closed. Round-phase inference uses those samples and
 +confirmed events. The initial short-clock phase is a buy-phase
-+assumption when using a configured roster. Round-win banners use the generic title.
++assumption when using a configured roster. Round-win banners display `Ace`,
++`Clutch`, `Team Ace`, and `Flawless` ceremonies from kill-feed, top-bar alive,
++and scoreboard state (`Thrifty` remains disabled upstream).
 +Current limitations include automatic roster lookup, live win-reason and map-end
-+handoff, observer-specific slot-order changes, and ability charges.
++handoff, observer-specific slot-order changes, `Thrifty` detection, and ability charges.
 diff --git a/src/app/components/combat/endround-banner/endround-banner.component.ts b/src/app/components/combat/endround-banner/endround-banner.component.ts
-index 081c7d2..bc7cb68 100644
+index 081c7d2..d1101fa 100644
 --- a/src/app/components/combat/endround-banner/endround-banner.component.ts
 +++ b/src/app/components/combat/endround-banner/endround-banner.component.ts
-@@ -50,6 +50,7 @@ export class EndroundBannerComponent {
-   }
+@@ -81,7 +81,7 @@ export class EndroundBannerComponent {
+     }
  
-   private calculateRoundWonType(): TranslateKeys {
-+    if (this.dataModel.observerReaderEnabled()) return TranslateKeys.Endround_RoundWin;
-     const wonTeam = this.dataModel.match().teams[this.teamWon()];
-     const lostTeam = this.dataModel.match().teams[this.teamWon() === 0 ? 1 : 0];
+     if (ace) return TranslateKeys.Endround_RoundAce;
+-    else if (this.clutch[this.teamWon()]) return TranslateKeys.Endround_RoundClutch;
++    else if (this.clutch[this.teamWon()] === 1) return TranslateKeys.Endround_RoundClutch;
+     else if (teamAce) return TranslateKeys.Endround_RoundTeamAce;
+     else if (flawless) return TranslateKeys.Endround_RoundFlawless;
+     else if (thrifty) return TranslateKeys.Endround_RoundThrifty;
+@@ -212,10 +212,21 @@ export class EndroundBannerComponent {
+     const roundPhase = this.dataModel.match().roundPhase;
+     const roundNumber = this.dataModel.match().roundNumber;
  
++    if (roundPhase !== "end" && roundNumber > 0 && roundNumber <= this.lastInRoundNumber) {
++      this.lastInRoundNumber = -1;
++      this.lastOutRoundNumber = -1;
++      this.clutch = [-1, -1];
++    }
++
+     this.calculateClutch();
+ 
+     if (roundPhase === "end") {
+-      if (roundNumber === this.lastInRoundNumber) return;
++      if (roundNumber === this.lastInRoundNumber) {
++        if (this.dataModel.observerReaderEnabled() && this.showAnimation && !this.clipClosing) {
++          this.roundWonType.set(this.calculateRoundWonType());
++        }
++        return;
++      }
+       this.lastInRoundNumber = roundNumber;
+ 
+       this.hide = false;
 diff --git a/src/app/components/combat/player-combat-card/player-combat-card-minimal.component.html b/src/app/components/combat/player-combat-card/player-combat-card-minimal.component.html
 index 8440074..16a13b8 100644
 --- a/src/app/components/combat/player-combat-card/player-combat-card-minimal.component.html
@@ -241,10 +267,10 @@ index a02836e..1c37c48 100644
    private jsonToMap(json: string): Map<string, string> {
 diff --git a/src/app/services/observer-reader.ts b/src/app/services/observer-reader.ts
 new file mode 100644
-index 0000000..7dbe3b3
+index 0000000..6fd28bf
 --- /dev/null
 +++ b/src/app/services/observer-reader.ts
-@@ -0,0 +1,842 @@
+@@ -0,0 +1,1096 @@
 +import type { IMatchData, IPlayerData, IRoundReason } from "./Types";
 +
 +type Side = "attack" | "defense";
@@ -295,7 +321,13 @@ index 0000000..7dbe3b3
 +    }
 +  | { type: "spike_planted" | "planted_indicator_cleared" }
 +  | { type: "spike_carrier"; display_side: "left" | "right" | null; slot: number | null }
-+  | { type: "kill_feed_candidate"; victim?: string }
++  | {
++      type: "kill_feed_candidate";
++      attacker?: string;
++      attacker_review?: boolean;
++      victim?: string;
++      victim_review?: boolean;
++    }
 +  | { type: "hud_alive"; left: (boolean | null)[]; right: (boolean | null)[] }
 +);
 +
@@ -414,11 +446,19 @@ index 0000000..7dbe3b3
 +  private statRounds = new Map<string, number>();
 +  // A lower K/D/A value repeated across snapshots replaces a stuck misread.
 +  private lowerStats = new Map<string, { value: number; count: number }>();
-+  // Roster ID of the player carrying the spike; null when nobody is.
++  // Carrier of the spike; null when nobody is.
 +  private carrier?: { team: number; id: number } | null;
 +  // Whether the top bar has reported the carrier. Tab rows are only a
 +  // fallback, because the top bar is visible all round.
 +  private carrierFromHud = false;
++  // Per-round ceremony tracking: preserved during roundPhase === "end"
++  // and cleared when the next round begins.
++  private feedKills: { time?: number; attackerId: number; victimId?: number }[] = [];
++  private hudDeaths: { time?: number; playerId: number }[] = [];
++  private revivedIds = new Set<number>();
++  private roundStartStats = new Map<number, { kills?: number; deaths?: number }>();
++  private roundBoardStats = new Map<number, { kills?: number; deaths?: number }>();
++  private endRoundStats = new Map<number, { kills?: number; deaths?: number }>();
 +
 +  reset() {
 +    this.roster = undefined;
@@ -444,6 +484,57 @@ index 0000000..7dbe3b3
 +    this.lowerStats.clear();
 +    this.carrier = undefined;
 +    this.carrierFromHud = false;
++    this.feedKills = [];
++    this.hudDeaths = [];
++    this.revivedIds.clear();
++    this.roundStartStats.clear();
++    this.roundBoardStats.clear();
++    this.endRoundStats.clear();
++  }
++
++  private startNewRound(keepEndStats: boolean) {
++    this.roundStartStats = keepEndStats ? new Map(this.endRoundStats) : new Map();
++    this.roundBoardStats.clear();
++    this.endRoundStats.clear();
++    this.alive.clear();
++    this.health = undefined;
++    this.buyCredits.clear();
++    this.feedKills = [];
++    this.hudDeaths = [];
++    this.revivedIds.clear();
++  }
++
++  private recordDeath(playerId: number, time?: number) {
++    if (this.alive.get(playerId) === false) return false;
++    this.alive.set(playerId, false);
++    this.hudDeaths.push({ time, playerId });
++    return true;
++  }
++
++  private feedKillsFor(id: number, upToTime?: number) {
++    const seenVictims = new Set<number>();
++    let count = 0;
++    for (const kill of this.feedKills) {
++      if (kill.attackerId !== id) continue;
++      if (upToTime !== undefined && kill.time !== undefined && kill.time > upToTime) continue;
++      if (kill.victimId === undefined) {
++        count++;
++      } else if (this.revivedIds.has(kill.victimId) || !seenVictims.has(kill.victimId)) {
++        seenVictims.add(kill.victimId);
++        count++;
++      }
++    }
++    return count;
++  }
++
++  private hudDeathsFor(id: number, upToTime?: number) {
++    let count = 0;
++    for (const death of this.hudDeaths) {
++      if (death.playerId !== id) continue;
++      if (upToTime !== undefined && death.time !== undefined && death.time > upToTime) continue;
++      count++;
++    }
++    return count;
 +  }
 +
 +  /** Whether an OCR'd cumulative K/D/A value should replace the stored one. */
@@ -482,17 +573,19 @@ index 0000000..7dbe3b3
 +    );
 +  }
 +
-+  private find(name: unknown, base: IMatchData) {
++  private find(name: unknown, base: IMatchData, teamIndex?: number) {
 +    if (typeof name !== "string" || !name.trim()) return undefined;
 +    const label = canonical(name);
 +    const matches = this.identities(base).flatMap((team, index) =>
-+      team
-+        .filter((p) =>
-+          [p.name, ...(p.aliases ?? [])].some(
-+            (alias) => typeof alias === "string" && canonical(alias) === label,
-+          ),
-+        )
-+        .map((player) => ({ player, index })),
++      teamIndex !== undefined && index !== teamIndex
++        ? []
++        : team
++            .filter((p) =>
++              [p.name, ...(p.aliases ?? [])].some(
++                (alias) => typeof alias === "string" && canonical(alias) === label,
++              ),
++            )
++            .map((player) => ({ player, index })),
 +    );
 +    return matches.length === 1 ? matches[0] : undefined;
 +  }
@@ -503,19 +596,21 @@ index 0000000..7dbe3b3
 +   * Fall back to one unique roster player whose name or alias the text contains
 +   * or nearly equals.
 +   */
-+  private findVictim(name: unknown, base: IMatchData) {
-+    const exact = this.find(name, base);
++  private findFeedPlayer(name: unknown, base: IMatchData, teamIndex?: number) {
++    const exact = this.find(name, base, teamIndex);
 +    if (exact || typeof name !== "string") return exact;
 +    const text = compact(name);
 +    if (text.length < 3) return undefined;
 +    const matches = this.identities(base).flatMap((team, index) =>
-+      team
-+        .filter((p) =>
-+          [p.name, ...(p.aliases ?? [])].some(
-+            (alias) => typeof alias === "string" && victimMatches(compact(alias), text),
-+          ),
-+        )
-+        .map((player) => ({ player, index })),
++      teamIndex !== undefined && index !== teamIndex
++        ? []
++        : team
++            .filter((p) =>
++              [p.name, ...(p.aliases ?? [])].some(
++                (alias) => typeof alias === "string" && victimMatches(compact(alias), text),
++              ),
++            )
++            .map((player) => ({ player, index })),
 +    );
 +    return matches.length === 1 ? matches[0] : undefined;
 +  }
@@ -546,6 +641,7 @@ index 0000000..7dbe3b3
 +    }
 +    this.lastClock = seconds;
 +    if (this.phase === previousPhase) return false;
++    if (previousPhase === "end") this.startNewRound(true);
 +    this.active = true;
 +    return true;
 +  }
@@ -583,6 +679,8 @@ index 0000000..7dbe3b3
 +            ? boardLeft + boardRight
 +            : (this.completedRound ?? 0);
 +        const identified = this.identifyRows(data.players, base);
++        const freshKills = new Map<number, number>();
++        const freshDeaths = new Map<number, number>();
 +        for (const [position, row] of data.players.entries()) {
 +          const found = identified[position];
 +          if (!found) continue;
@@ -612,6 +710,13 @@ index 0000000..7dbe3b3
 +              )
 +            )
 +              continue;
++            if (key === "kills") {
++              const k = numeric(value);
++              if (k !== undefined) freshKills.set(found.player.id, k);
++            } else if (key === "deaths") {
++              const d = numeric(value);
++              if (d !== undefined) freshDeaths.set(found.player.id, d);
++            }
 +            if (key === "credits" && (numeric(value) ?? Infinity) > 9000) continue;
 +            if (key === "ultimate" && typeof value === "string" && value !== "READY") {
 +              const parts = /^(\d+)\/(\d+)$/.exec(value);
@@ -659,6 +764,64 @@ index 0000000..7dbe3b3
 +        if (parts && !this.spike && this.lastHudClockTime === undefined) {
 +          this.updatePhaseFromClock(Number(parts[1]) * 60 + Number(parts[2]), false);
 +        }
++        const teams = this.identities(base);
++        const isRoundOne =
++          (this.completedRound ?? 0) === 0 &&
++          (!this.score || (this.score[0] === 0 && this.score[1] === 0)) &&
++          rounds === 0;
++        const isRoundOneEnd = this.phase === "end" && this.completedRound === 1;
++        const allLosersDead =
++          this.winner !== undefined &&
++          teams[1 - this.winner].length === 5 &&
++          teams[1 - this.winner].every((p) => this.alive.get(p.id) === false);
++        const acceptEndBoard =
++          time === undefined ||
++          this.lastRoundWinTime === undefined ||
++          time - this.lastRoundWinTime <= 1.0 ||
++          allLosersDead;
++        const recordStat = (
++          id: number,
++          stat: "kills" | "deaths",
++          value: number,
++          eventCount: number,
++        ) => {
++          if (this.phase === "end") {
++            const endPrev = this.endRoundStats.get(id) ?? {};
++            this.endRoundStats.set(id, { ...endPrev, [stat]: value });
++            if (acceptEndBoard) {
++              const boardPrev = this.roundBoardStats.get(id) ?? {};
++              this.roundBoardStats.set(id, { ...boardPrev, [stat]: value });
++              const startPrev = this.roundStartStats.get(id) ?? {};
++              if (startPrev[stat] === undefined) {
++                const baseVal = isRoundOneEnd ? 0 : Math.max(0, value - eventCount);
++                this.roundStartStats.set(id, { ...startPrev, [stat]: baseVal });
++              }
++            }
++          } else if (
++            this.phase === "shopping" &&
++            this.feedKills.length === 0 &&
++            this.hudDeaths.length === 0
++          ) {
++            const startPrev = this.roundStartStats.get(id) ?? {};
++            this.roundStartStats.set(id, { ...startPrev, [stat]: value });
++            const boardPrev = this.roundBoardStats.get(id) ?? {};
++            this.roundBoardStats.set(id, { ...boardPrev, [stat]: value });
++          } else {
++            const boardPrev = this.roundBoardStats.get(id) ?? {};
++            this.roundBoardStats.set(id, { ...boardPrev, [stat]: value });
++            const startPrev = this.roundStartStats.get(id) ?? {};
++            if (startPrev[stat] === undefined) {
++              const baseVal = isRoundOne ? 0 : Math.max(0, value - eventCount);
++              this.roundStartStats.set(id, { ...startPrev, [stat]: baseVal });
++            }
++          }
++        };
++        for (const [id, value] of freshKills) {
++          recordStat(id, "kills", value, this.feedKillsFor(id, time));
++        }
++        for (const [id, value] of freshDeaths) {
++          recordStat(id, "deaths", value, this.hudDeathsFor(id, time));
++        }
 +        if (this.phase === "shopping") {
 +          for (const [position, row] of data.players.entries()) {
 +            const found = identified[position];
@@ -692,6 +855,7 @@ index 0000000..7dbe3b3
 +        this.health = [event.left, event.right];
 +        return true;
 +      case "spike_planted":
++        if (this.phase === "end") this.startNewRound(true);
 +        this.active = true;
 +        this.spike = true;
 +        this.plantedThisRound = true;
@@ -734,9 +898,7 @@ index 0000000..7dbe3b3
 +              (score[0] === previous[0] && score[1] === previous[1])) return false;
 +          // A round ended while capture was away. Keep confirmed history
 +          // and cumulative stats, and let fresh cues establish the new round.
-+          this.alive.clear();
-+          this.health = undefined;
-+          this.buyCredits.clear();
++          this.startNewRound(false);
 +          this.spike = event.spike_planted === true;
 +          this.plantedThisRound = this.spike;
 +          this.phase = this.spike ? "combat" : undefined;
@@ -768,11 +930,37 @@ index 0000000..7dbe3b3
 +        this.plantedThisRound = false;
 +        this.phase = "end";
 +        this.spike = false;
-+        this.alive.clear();
 +        return true;
 +      case "hud_alive": {
 +        if (typeof event.time === "number" && event.time < (this.lastRoundWinTime ?? -Infinity)) return false;
 +        if (!this.roster || event.left?.length !== 5 || event.right?.length !== 5) return false;
++        const sinceWin =
++          typeof event.time === "number" && this.lastRoundWinTime !== undefined
++            ? event.time - this.lastRoundWinTime
++            : 0;
++        if (this.phase === "end") {
++          const allStates = [...event.left, ...event.right];
++          const allAliveNow =
++            allStates.some((state) => state === true) &&
++            allStates.every((state) => state === null || state === true);
++          const hadDead = [...this.alive.values()].some((state) => state === false);
++          if (sinceWin >= 6.8 && allAliveNow && hadDead) {
++            this.startNewRound(true);
++            this.phase = "shopping";
++          } else if (sinceWin > 0.75) {
++            return false;
++          } else {
++            let changed = false;
++            [event.left, event.right].forEach((states, team) =>
++              states.forEach((state, slot) => {
++                const player = this.roster?.teams[team]?.players[slot];
++                if (state !== false || !player) return;
++                if (this.recordDeath(player.id, event.time)) changed = true;
++              }),
++            );
++            return changed;
++          }
++        }
 +        // Top-bar portraits keep roster (HUD) order. A dead portrait is flat
 +        // and team-tinted, so it confirms a death the kill feed couldn't name,
 +        // and a detailed one confirms a living (or revived) player. Unknown
@@ -782,16 +970,43 @@ index 0000000..7dbe3b3
 +          states.forEach((state, slot) => {
 +            const player = this.roster?.teams[team]?.players[slot];
 +            if (typeof state !== "boolean" || !player) return;
-+            changed ||= this.alive.get(player.id) !== state;
-+            this.alive.set(player.id, state);
++            if (state === false) {
++              if (this.recordDeath(player.id, event.time)) changed = true;
++            } else {
++              if (this.alive.get(player.id) === false) this.revivedIds.add(player.id);
++              if (this.alive.get(player.id) !== true) {
++                this.alive.set(player.id, true);
++                changed = true;
++              }
++            }
 +          }),
 +        );
 +        return changed;
 +      }
 +      case "kill_feed_candidate": {
-+        const victim = this.findVictim(event.victim, base);
-+        if (!victim) return false;
-+        this.alive.set(victim.player.id, false);
++        if (
++          this.phase === "end" &&
++          (typeof event.time !== "number" ||
++            this.lastRoundWinTime === undefined ||
++            event.time - this.lastRoundWinTime > 0.25)
++        ) {
++          return false;
++        }
++        const victim = this.findFeedPlayer(event.victim, base);
++        const attacker = this.findFeedPlayer(
++          event.attacker,
++          base,
++          victim ? 1 - victim.index : undefined,
++        );
++        if (!victim && !attacker) return false;
++        if (victim) this.recordDeath(victim.player.id, event.time);
++        if (attacker) {
++          this.feedKills.push({
++            time: event.time,
++            attackerId: attacker.player.id,
++            victimId: victim?.player.id,
++          });
++        }
 +        return true;
 +      }
 +      default:
@@ -975,6 +1190,13 @@ index 0000000..7dbe3b3
 +    const currentRound = this.currentRound(base);
 +    const attackIndex = this.attackTeam(base);
 +    const identities = this.identities(base);
++    const playerDisplayNames = new Map<number, string>();
++    identities.forEach((teamPlayers, teamIndex) => {
++      teamPlayers.forEach((entry) => {
++        const source = base.teams[teamIndex]?.players.find((p) => p.playerId === entry.id);
++        playerDisplayNames.set(entry.id, source?.name ?? entry.name);
++      });
++    });
 +    // The round graph expects a slot for every round it draws: twelve, then
 +    // 24 after round 12, then overtime in pairs. Unplayed rounds stay empty,
 +    // and the current round's slot carries the highlight.
@@ -1021,6 +1243,61 @@ index 0000000..7dbe3b3
 +        const money = numeric(row && field(row, "credits")) ?? source.money;
 +        const baseline = this.buyCredits.get(entry.id);
 +        const isAlive = this.alive.get(entry.id) ?? source.isAlive;
++        const start = this.roundStartStats.get(entry.id);
++        const board = this.roundBoardStats.get(entry.id);
++        const startKills =
++          start?.kills ?? (currentRound === 1 && board?.kills !== undefined ? 0 : undefined);
++        const startDeaths =
++          start?.deaths ?? (currentRound === 1 && board?.deaths !== undefined ? 0 : undefined);
++        const boardKillsDelta =
++          startKills !== undefined && board?.kills !== undefined
++            ? Math.max(0, board.kills - startKills)
++            : 0;
++        const boardDeathsDelta =
++          startDeaths !== undefined && board?.deaths !== undefined
++            ? Math.max(0, board.deaths - startDeaths)
++            : 0;
++        const feedKillsCount = this.feedKillsFor(entry.id);
++        const hudDeathsCount = this.hudDeathsFor(entry.id);
++        const killsThisRound = Math.max(feedKillsCount, boardKillsDelta);
++        const deathsThisRound = Math.max(hudDeathsCount, boardDeathsDelta);
++        const distinctVictimIds = new Set<number>();
++        for (const kill of this.feedKills) {
++          if (kill.attackerId === entry.id && kill.victimId !== undefined) {
++            distinctVictimIds.add(kill.victimId);
++          }
++        }
++        let killedPlayerNames = [...distinctVictimIds]
++          .map((id) => playerDisplayNames.get(id))
++          .filter((name): name is string => typeof name === "string");
++        const enemyEntries = identities[1 - index] ?? [];
++        if (enemyEntries.length === 5) {
++          const allEnemiesDead = enemyEntries.every((e) => this.alive.get(e.id) === false);
++          const noEnemyRevived = enemyEntries.every((e) => {
++            if (this.revivedIds.has(e.id)) return false;
++            const eStart = this.roundStartStats.get(e.id);
++            const eBoard = this.roundBoardStats.get(e.id);
++            const eStartDeaths =
++              eStart?.deaths ?? (currentRound === 1 && eBoard?.deaths !== undefined ? 0 : undefined);
++            const eBoardDeaths =
++              eStartDeaths !== undefined && eBoard?.deaths !== undefined
++                ? Math.max(0, eBoard.deaths - eStartDeaths)
++                : 0;
++            return Math.max(this.hudDeathsFor(e.id), eBoardDeaths) <= 1;
++          });
++          const noEnemyUltClone = enemyEntries.every(
++            (e) => !["Apollo", "Phoenix", "Grenadier"].includes(e.agent),
++          );
++          if (
++            allEnemiesDead &&
++            noEnemyRevived &&
++            (boardKillsDelta >= 5 || (feedKillsCount >= 5 && noEnemyUltClone))
++          ) {
++            killedPlayerNames = enemyEntries
++              .map((e) => playerDisplayNames.get(e.id))
++              .filter((name): name is string => typeof name === "string");
++          }
++        }
 +        return {
 +          ...source,
 +          isAlive,
@@ -1043,6 +1320,9 @@ index 0000000..7dbe3b3
 +          kills: numeric(row && field(row, "kills")) ?? source.kills,
 +          deaths: numeric(row && field(row, "deaths")) ?? source.deaths,
 +          assists: numeric(row && field(row, "assists")) ?? source.assists,
++          killsThisRound,
++          deathsThisRound,
++          killedPlayerNames,
 +          money,
 +          moneySpent: baseline === undefined ? source.moneySpent : Math.max(0, baseline - money),
 +          highestWeapon: typeof weapon === "string" ? weapon : source.highestWeapon,

@@ -98,7 +98,9 @@ function renderStatus(status) {
   graphicLink.hidden = !status.postgame_url;
   if (status.postgame_url) graphicLink.href = status.postgame_url;
   element("events").textContent = status.events.map(event => {
-    const detail = event.score?.join("–") ?? event.victim ??
+    const kill = typeof event.attacker === "string" && typeof event.victim === "string"
+      ? `${event.attacker} → ${event.victim}` : event.victim;
+    const detail = event.score?.join("–") ?? kill ??
       (event.visible === undefined ? "" : event.visible ? "open" : "closed");
     return `${event.time?.toFixed(2) ?? "—"} s  ${event.type.replaceAll("_", " ")} ${detail}`.trimEnd();
   }).join("\n") || "Waiting for events.";

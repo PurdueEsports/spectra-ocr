@@ -182,11 +182,12 @@ recorded timing.
   rows, because teal victim halves fade to dark next to the portrait; on a
   two-minute replay recording it caught 7 of 14 kills, and the range catches
   all 14. Its weapon templates
-  are mirrored relative to the scoreboard. `--kill-names` attempts victim OCR
-  on the event crop, using each pixel's darkest channel rather than gray. A
-  teal banner converts to gray ~154, above the 145 name threshold, so teal
-  victims (one side's deaths) read as "|" and never greyed out. For these
-  checks without scheduling scoreboard OCR, use `--events-only`. The round-win and victim-name flags still use Tesseract.
+  are mirrored relative to the scoreboard. `--kill-names` attempts attacker and
+  victim OCR on the event crops (`attacker_crop_1080p` and `victim_crop_1080p`),
+  using each pixel's darkest channel rather than gray. A teal banner converts to
+  gray ~154, above the 145 name threshold, so teal banners otherwise read as "|"
+  and never resolved. For these
+  checks without scheduling scoreboard OCR, use `--events-only`. The round-win and kill-name flags still use Tesseract.
 - **Round wins.** With `--round-wins`, a dedicated OCR engine samples the two
   top-HUD score digits on an interval of roughly 50 ms. Three matching,
   unflagged samples establish a score. A single-point increase emits
@@ -236,7 +237,7 @@ can omit `time`.
 | `hud_score` | Confirmed `score` in HUD left/right order on startup or after a score jump, with current planted-spike evidence. No winner is inferred. Once a score is established, any change other than one point on one side must read the same for 2 s (`RoundWinDetector.JUMP_HOLD`); unreadable frames don't restart that wait. This stops a brief misread such as 4 → 9 from reaching the overlay, which never lowers a score. |
 | `spike_planted`, `planted_indicator_cleared` | Planted icon appearance and clearance. Clearance can be caused by a confirmed round win or the icon remaining absent. Use round-history evidence to distinguish a detonation from a defuse. |
 | `spike_carrier` | Purdue top bar. `display_side` and `slot` (1-5, HUD order) of the slot with the white spike icon below its health bar, plus `similarity`; both `null` once no slot shows it (dropped, planted, or carrier dead). Sent on each change after three agreeing reads 0.2 s apart. Two icons or bright scenery that floods a slot count as unclear and keep the last state. The overlay maps the slot through the roster and shows the carrier only while that team attacks, the player is alive, and the spike isn't planted. Without these events it falls back to the Tab rows' `spike` cells. |
-| `kill_feed_candidate` | Candidate weapon match. Purdue provides a slot, killer color, and victim crop; `--kill-names` can add `victim` and `victim_review`. A candidate may still lack a roster match. |
+| `kill_feed_candidate` | Candidate weapon match. Purdue provides a slot, killer color, `victim_crop_1080p`, and (when located left of the weapon icon) `attacker_crop_1080p`; `--kill-names` can add `attacker`, `attacker_review`, `victim`, and `victim_review`. A candidate may still lack a roster match. |
 | `hud_alive` | Purdue top bar. `left` and `right`, five slots each in HUD order: `true` for a detailed portrait, `false` for a dead player's flat team-tinted silhouette, `null` until a slot has been confirmed. Sent on each change after three agreeing reads 0.2 s apart. The overlay maps slots through the roster and applies only `true`/`false`, so a revive clears a death and the kill feed still greys players out first. |
 | `approximate_health` | `left` and `right`, five slots each. Values are fractions from 0 to 1 or `null`. |
 | `reader_reset`, `roster` | Clears reader state or provides stable numeric IDs, names, agent asset keys, and the initial attacker team. See the [example roster](../examples/roster.json). |
@@ -329,17 +330,26 @@ map list, logos, and series score still come from the production feed.
   defenders win after a plant, detonated when the attackers do, and kills
   otherwise. The result appears at its round number even if earlier rounds
   are missing. A later Tab read can fill the gaps and correct the provisional
-  reason when it agrees with the HUD winner. The default round-win
-  display is generic. Overtime, automatic map reset, and automatic series
+  reason when it agrees with the HUD winner. Round-win banners evaluate
+  `Ace`, `Clutch`, `Team Ace`, and `Flawless` ceremonies from per-round
+  `killsThisRound`, `deathsThisRound`, `killedPlayerNames`, and `isAlive`
+  state preserved across `roundPhase === "end"` until the next round starts;
+  `Thrifty` remains disabled upstream because full loadout totals (including
+  abilities and sidearms) are unavailable. Overtime, automatic map reset, and automatic series
   advancement are still unverified or unimplemented.
-- **Combat details.** An unambiguously matched victim can be marked dead.
+- **Combat details.** An unambiguously matched victim can be marked dead, and an
+  unambiguously matched attacker (restricted to the opposite team when the victim
+  is known) records a round kill and victim name.
   Kill-feed OCR adds trailing marks ("Rook *;", "Marlow —") and spaces guild
   tags unevenly, so after an exact match fails the overlay compares letters
   and digits only. It accepts one unique roster player whose name or alias of
   four or more characters appears in the text, or whose name of six or more
   is within two edits. Names the OCR can't read, such as Hangul, still need a
   matching alias.
-  Attacker identity and revive tracking are incomplete. The health bar uses
+  End-of-round `isAlive` and per-round K/D state stay frozen after `round_won`
+  (allowing a short detector-lag window for the final kill) so post-round deaths
+  do not alter `Flawless` or `Clutch`; `hud_alive` transitions track revives to
+  preserve `deathsThisRound` and avoid false `Ace` completion. The health bar uses
   the estimated fill without a numeric HP label in reader mode. Per-player
   ability charges aren't collected.
 

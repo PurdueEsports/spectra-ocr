@@ -151,26 +151,32 @@ def template_masks(directory, suffix):
     return masks
 
 
-def match_icon(mask, templates, widths, minimum=0.70, margin=0.05):
+def match_icon(mask, templates, widths, minimum=0.70, margin=0.05, locate=False):
     candidates = []
     mask = mask.astype(np.float32)
     for name, template in templates.items():
         best = 0.0
+        best_box = None
         for width in widths:
             height = round(width * template.shape[0] / template.shape[1])
             if not 2 <= height <= mask.shape[0] or width > mask.shape[1]:
                 continue
             sprite = cv2.resize(template, (width, height))
-            score = cv2.matchTemplate(mask, sprite, cv2.TM_CCOEFF_NORMED).max()
-            best = max(best, float(score))
-        candidates.append((best, name))
-    top = sorted(candidates, reverse=True)[:3]
+            _, score, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(mask, sprite, cv2.TM_CCOEFF_NORMED))
+            if float(score) > best:
+                best = float(score)
+                best_box = (int(x), int(y), int(width), int(height))
+        candidates.append((best, name, best_box))
+    top = sorted(candidates, key=lambda item: (item[0], item[1]), reverse=True)[:3]
     accept = bool(top and top[0][0] >= minimum and (len(top) == 1 or top[0][0] - top[1][0] >= margin))
-    return {
+    result = {
         "value": top[0][1] if accept else None,
-        "candidates": [{"value": name, "similarity": round(score, 3)} for score, name in top],
+        "candidates": [{"value": name, "similarity": round(score, 3)} for score, name, _ in top],
         "review": not accept,
     }
+    if locate and top:
+        result["box"] = list(top[0][2]) if top[0][2] is not None else None
+    return result
 
 
 def extract(frame, assets, layout="broadcast", live_reader=None, loaded_templates=None, board_offset=(0, 0),

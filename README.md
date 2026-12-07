@@ -4,7 +4,7 @@ Spectra OCR reads the VALORANT observer HUD and scoreboard from the screen and
 sends the live gameplay data to a patched Spectra VAL26 overlay in vMix. Spectra
 still supplies team graphics, vetoes, series maps and the series score. The
 reader adds round state, kills, deaths, spike plants and the spike carrier,
-round wins and the round graph, approximate HP, guns, shields, ult charge,
+round wins, round ceremonies, and the round graph, approximate HP, guns, shields, ult charge,
 credits and K/D/A.
 
 **VAL26 modification notice.** This repository distributes a patch that modifies

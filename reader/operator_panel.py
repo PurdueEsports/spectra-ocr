@@ -401,7 +401,7 @@ class ReaderSession:
                                 self.last_score = score
                         if kind not in ("scoreboard", "approximate_health", "round_clock"):
                             self.events.append({key: event[key] for key in
-                                                ("type", "time", "visible", "score", "victim") if key in event})
+                                                ("type", "time", "visible", "score", "attacker", "victim") if key in event})
             except OSError:
                 self.end(reader)
             finally:
