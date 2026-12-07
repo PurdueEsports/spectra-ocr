@@ -62,14 +62,24 @@
 
   <div class="columns">
     <section class="card">
-      <h2>Agent select</h2>
-      <p>Capture after agent lock. Review each match before saving the roster for the next reader start.</p>
+      <h2>Roster</h2>
+      <p>Read agent select after agents lock in. If agent select was missed, read the top bar and Tab board
+        during the map instead. Review each slot before saving.</p>
+      <label>Screen
+        <select id="screen">
+          <option value="agent_select">Agent select</option>
+          <option value="hud">In game: top bar and Tab board</option>
+        </select>
+      </label>
       <div class="actions">
         <button type="button" id="capture">Capture display in 3 s</button>
         <label for="upload" class="button">Load screenshot</label>
         <input id="upload" type="file" accept="image/png,image/jpeg" class="visually-hidden">
       </div>
-      <img id="preview" alt="Agent-select screenshot for roster review" hidden>
+      <p id="screen-hint" class="secondary" hidden>Hold Tab during the capture. The reader must be stopped to
+        capture, or take a screenshot and load it while the reader runs. A saved roster goes to the overlay
+        straight away.</p>
+      <img id="preview" alt="Screenshot for roster review" hidden>
       <form id="review" hidden>
         <div id="slots"></div>
         <button type="submit" class="primary" id="save-roster">Save reviewed roster</button>
@@ -89,6 +99,7 @@
       <details class="card settings">
         <summary>Reader settings</summary>
         <form id="config">
+          <p id="settings-note" class="secondary" hidden>Paths and server settings are read-only here. Change them in the panel on the reader PC.</p>
           <label>Roster JSON<input name="roster" required></label>
           <label>Asset directory<input name="assets" required></label>
           <label>Spike image template<input name="spike_template" required></label>
@@ -105,7 +116,7 @@
           <fieldset>
             <legend>Overlay server for vMix</legend>
             <div class="field-grid">
-              <label>This PC's LAN IP <span class="secondary">(blank: this PC only)</span>
+              <label>This PC's LAN IP <span class="secondary">(blank: every interface)</span>
                 <input name="lan_ip" placeholder="192.168.1.50" inputmode="decimal"></label>
               <label>Overlay port<input type="number" name="overlay_port" min="1" max="65535" required></label>
             </div>

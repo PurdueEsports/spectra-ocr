@@ -26,6 +26,7 @@ button, .button {
 }
 button:hover:not(:disabled), .button:hover { border-color: var(--accent); }
 button:disabled { opacity: .45; cursor: default; }
+input[readonly] { opacity: .55; cursor: not-allowed; }
 .primary { background: var(--accent); color: #122b26; border-color: transparent; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 #upload:focus-visible + * { outline: none; }
@@ -66,7 +67,8 @@ summary { cursor: pointer; font-weight: 600; }
 label { font-size: .9rem; }
 input, select { width: 100%; min-width: 0; color: inherit; background: #121821; border: 1px solid var(--line);
   border-radius: 5px; padding: 6px 8px; font: inherit; }
-label input { display: block; margin-top: 3px; }
+label input, label select { display: block; margin-top: 3px; }
+#review .field-grid { margin: 4px 0 12px; }
 .field-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 9px; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; clip-path: inset(50%); overflow: hidden; }
 [hidden] { display: none !important; }
