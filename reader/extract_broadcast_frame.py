@@ -32,7 +32,7 @@ FORMATS = {
 }
 
 
-def read_text(crop, field):
+def read_text(crop, field, tesseract="tesseract"):
     gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
     gray = cv2.resize(gray, None, fx=6, fy=6, interpolation=cv2.INTER_CUBIC)
     variants = ((145, 7), (165, 7), (130, 7), (155, 8))
@@ -40,7 +40,7 @@ def read_text(crop, field):
     for threshold, page_mode in variants:
         prepared = np.where(gray >= threshold, 0, 255).astype(np.uint8)
         prepared = cv2.copyMakeBorder(prepared, 12, 12, 12, 12, cv2.BORDER_CONSTANT, value=255)
-        command = ["tesseract", "stdin", "stdout", "--psm", str(page_mode)]
+        command = [tesseract, "stdin", "stdout", "--psm", str(page_mode)]
         if field in FORMATS:
             command += ["-c", "tessedit_char_whitelist=0123456789,/:READY"]
         result = subprocess.run(
@@ -199,11 +199,13 @@ def extract(frame, assets, layout="broadcast", live_reader=None, loaded_template
     def prepared(image, field):
         return mask_credit_symbol(image) if layout == "purdue" and field == "credits" else image
 
-    def run(job):
-        field, box = job
-        return read_text(prepared(crop(box), field), field)
-
     if live_reader is None:
+        tesseract = project.tesseract_executable()
+
+        def run(job):
+            field, box = job
+            return read_text(prepared(crop(box), field), field, tesseract)
+
         with ThreadPoolExecutor(max_workers=6) as pool:
             text = dict(zip(jobs, pool.map(run, jobs.values())))
     else:
@@ -332,7 +334,8 @@ def main():
         parser.error(f"Cannot read image: {args.image}")
     if not (args.assets / "weapons").is_dir():
         parser.error("The assets directory must contain Spectra's weapons subdirectory")
-    print(json.dumps(extract(frame, args.assets, args.layout), indent=2, ensure_ascii=False))
+    # ASCII escapes keep the JSON intact when Windows redirects stdout in a legacy code page.
+    print(json.dumps(extract(frame, args.assets, args.layout), indent=2, ensure_ascii=True))
 
 
 if __name__ == "__main__":

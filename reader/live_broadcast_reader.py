@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import sys
 import time
 
@@ -555,6 +556,11 @@ def main():
     if args.scoreboard_hz <= 0:
         parser.error("--scoreboard-hz must be positive")
 
+    # The panel stops the reader with CTRL_BREAK on Windows and SIGTERM
+    # elsewhere. Treat either like Ctrl+C so the capture and OCR are released.
+    stop_signal = getattr(signal, "SIGBREAK", None) if os.name == "nt" else signal.SIGTERM
+    if stop_signal is not None:
+        signal.signal(stop_signal, signal.default_int_handler)
     reader = event_ocr = capture = None
     try:
         if args.desktop is not None:
@@ -598,6 +604,8 @@ def main():
                     time_origin=args.time_origin)
     except (RuntimeError, OSError, IndexError, ValueError) as error:
         parser.error(str(error))
+    except KeyboardInterrupt:
+        print("Reader stopped.", file=sys.stderr)
     finally:
         if capture is not None:
             capture.release()

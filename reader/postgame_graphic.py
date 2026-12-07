@@ -222,6 +222,21 @@ def watch(args, roster, key):
     return wait_for_stats(path, key, roster, args.map, score, armed_at, seen, args.wait)
 
 
+def replace_file(source, target, attempts=40):
+    """Replace target, retrying while Windows reports it open elsewhere.
+
+    The overlay server may be streaming latest.png to vMix; Windows refuses
+    to replace a file another process has open.
+    """
+    for attempt in range(attempts):
+        try:
+            return source.replace(target)
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(0.05)
+
+
 def publish_latest(archive):
     latest = archive.with_name("latest.png")
     pending = None
@@ -230,7 +245,7 @@ def publish_latest(archive):
             pending = Path(temp.name)
             with archive.open("rb") as source:
                 copyfileobj(source, temp)
-        pending.replace(latest)
+        replace_file(pending, latest)
     finally:
         if pending is not None:
             pending.unlink(missing_ok=True)
@@ -330,7 +345,7 @@ def render(match, roster, generator, output_dir, *, replace=False, team_names=No
         pending = Path(temp.name)
     try:
         builder.img.save(pending, format="PNG")
-        pending.replace(target)
+        replace_file(pending, target)
     finally:
         pending.unlink(missing_ok=True)
     publish_latest(target)

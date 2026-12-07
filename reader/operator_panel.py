@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler
 import json
 import os
 from pathlib import Path
-import shutil
+import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -45,8 +45,8 @@ DEFAULTS = {
     "spike_template": relative(project.SPIKE_TEMPLATE),
     "layout": relative(DEFAULT_LAYOUT),
     "tesseract": "tesseract",
-    "tesseract_library": r"C:\Program Files\Tesseract-OCR\libtesseract-5.dll" if os.name == "nt" else "",
-    "tessdata": r"C:\Program Files\Tesseract-OCR\tessdata" if os.name == "nt" else "",
+    "tesseract_library": str(project.WINDOWS_TESSERACT / "libtesseract-5.dll") if os.name == "nt" else "",
+    "tessdata": str(project.WINDOWS_TESSERACT / "tessdata") if os.name == "nt" else "",
     "adapter": 0,
     "display": 0,
     "fps": 60,
@@ -68,19 +68,10 @@ def project_path(path):
 
 
 def tesseract_executable(config):
-    """Find the Tesseract CLI on PATH, or beside the configured DLL.
-
-    The Windows installer doesn't add Tesseract to PATH by default.
-    """
     name = config["tesseract"]
-    found = shutil.which(name)
-    if found:
-        return found
-    if os.name == "nt" and name == DEFAULTS["tesseract"] and config["tesseract_library"]:
-        beside = project_path(config["tesseract_library"]).with_name("tesseract.exe")
-        if beside.is_file():
-            return str(beside)
-    return str(project_path(name))
+    library = project_path(config["tesseract_library"]) if config["tesseract_library"] else None
+    found = project.tesseract_executable(name, library)
+    return found if found != name else str(project_path(name))
 
 
 class PostgameJob:
@@ -249,7 +240,10 @@ class ReaderSession:
                 command += ["--" + key.replace("_", "-"), str(project_path(config[key]))]
         env = dict(os.environ, PYTHONUTF8="1")
         self.ensure_relay(config)
-        reader = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        # On Windows, a separate process group lets end() send CTRL_BREAK to the
+        # reader alone, so it can release the capture instead of being killed.
+        group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {}
+        reader = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **group)
         # Subscribers receive this roster after the reset, and after any later reset.
         self.send(roster)
         if not resume:
@@ -318,8 +312,7 @@ class ReaderSession:
                             self.events.append({key: event[key] for key in
                                                 ("type", "time", "visible", "score", "victim") if key in event})
             except OSError:
-                if reader.poll() is None:
-                    reader.terminate()
+                self.end(reader)
             finally:
                 if postgame:
                     postgame.cancel_if_unfinished()
@@ -327,7 +320,15 @@ class ReaderSession:
     @staticmethod
     def end(process):
         if process is not None and process.poll() is None:
-            process.terminate()
+            # terminate() is a hard kill on Windows; CTRL_BREAK lets the
+            # reader run its cleanup first.
+            try:
+                if os.name == "nt":
+                    process.send_signal(signal.CTRL_BREAK_EVENT)
+                else:
+                    process.terminate()
+            except OSError:
+                process.terminate()
             try:
                 process.wait(timeout=3)
             except subprocess.TimeoutExpired:

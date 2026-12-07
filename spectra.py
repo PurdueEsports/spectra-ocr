@@ -74,7 +74,8 @@ def runtime_python(args):
 def git(*arguments, check=True, quiet=False, binary=False):
     git_path = shutil.which("git")
     if not git_path:
-        raise SetupError("Git is not on PATH. Install Git for Windows, then open a new terminal.")
+        raise SetupError("Git is not on PATH. Install Git for Windows"
+                         + (f" (`{winget_command('Git')}`)" if WINDOWS else "") + ", then open a new terminal.")
     command = [git_path, *map(str, arguments)]
     if not quiet:
         say("  > git " + " ".join(map(str, arguments)))
@@ -92,8 +93,103 @@ def find_npm(args):
     if not npm:
         hint = (" If you use fnm, run `fnm env --use-on-cd | Out-String | Invoke-Expression` "
                 "in this PowerShell first." if WINDOWS else "")
-        raise SetupError("npm is not on PATH. Install Node.js LTS, or pass --npm." + hint)
+        install = f" (`{winget_command('Node.js LTS')}`)" if WINDOWS else ""
+        raise SetupError(f"npm is not on PATH. Install Node.js LTS{install}, or pass --npm." + hint)
     return npm
+
+
+# ---------------------------------------------------------------- prerequisites
+
+# What setup can install with winget on Windows: the package and the folder
+# its installer uses. Tesseract's installer doesn't add itself to PATH.
+WINGET_PACKAGES = {
+    "Git": ("Git.Git", Path(r"C:\Program Files\Git\cmd")),
+    "Node.js LTS": ("OpenJS.NodeJS.LTS", Path(r"C:\Program Files\nodejs")),
+    "Tesseract OCR": ("UB-Mannheim.TesseractOCR", project.WINDOWS_TESSERACT),
+}
+
+
+def winget_command(name):
+    return f"winget install -e --id {WINGET_PACKAGES[name][0]} --source winget"
+
+
+def refresh_path():
+    """Add the saved PATH and the installers' folders to this process's PATH.
+
+    A terminal keeps the PATH it started with, so a program installed since
+    then (by winget here, or by hand) would otherwise need a new terminal.
+    """
+    if not WINDOWS:
+        return
+    import winreg
+    entries = os.environ.get("PATH", "").split(os.pathsep)
+    for root, key in ((winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+                      (winreg.HKEY_CURRENT_USER, "Environment")):
+        try:
+            with winreg.OpenKey(root, key) as handle:
+                entries += os.path.expandvars(winreg.QueryValueEx(handle, "Path")[0]).split(os.pathsep)
+        except OSError:
+            pass
+    entries += [str(folder) for _, folder in WINGET_PACKAGES.values() if folder.is_dir()]
+    os.environ["PATH"] = os.pathsep.join(dict.fromkeys(entry for entry in entries if entry))
+
+
+def saved_tesseract_paths():
+    """The Tesseract paths saved in the operator panel, or the installer's defaults."""
+    settings = project.OPERATOR_WORKSPACE / "settings.json"
+    saved = json.loads(settings.read_text(encoding="utf-8")) if settings.is_file() else {}
+    return {"tesseract_library": saved.get("tesseract_library",
+                                            str(project.WINDOWS_TESSERACT / "libtesseract-5.dll")),
+            "tessdata": saved.get("tessdata", str(project.WINDOWS_TESSERACT / "tessdata"))}
+
+
+def installed(name, args):
+    if name == "Git":
+        return bool(shutil.which("git"))
+    if name == "Node.js LTS":
+        return bool(shutil.which(args.npm or "npm"))
+    library = saved_tesseract_paths()["tesseract_library"]
+    return bool(library and Path(library).is_file() or shutil.which("tesseract"))
+
+
+def confirm(question, assume_yes):
+    if assume_yes:
+        return True
+    if not sys.stdin.isatty():
+        return False
+    try:
+        answer = input(f"  {question} [Y/n] ").strip().lower()
+    except EOFError:
+        return False
+    return answer in ("", "y", "yes")
+
+
+def install_missing(args, needed):
+    """Offer to install missing programs with winget. Windows only."""
+    missing = [name for name in needed if not installed(name, args)]
+    if not WINDOWS or not missing:
+        return
+    say("Prerequisites")
+    winget = shutil.which("winget")
+    for name in missing:
+        command = winget_command(name)
+        if not winget:
+            say(f"  missing: {name}. Install it by hand, or install App Installer from the "
+                f"Microsoft Store and run `{command}`.")
+            continue
+        if not confirm(f"{name} is missing. Install it with winget?", args.yes):
+            say(f"  skipped: {name}. To install it later, run `{command}`.")
+            continue
+        try:
+            run([winget, *command.split()[1:], "--accept-package-agreements", "--accept-source-agreements"])
+        except SetupError as error:
+            # winget also exits nonzero when the package is already installed.
+            say(f"  winget: {error}")
+        refresh_path()
+        if installed(name, args):
+            say(f"  ok: {name}")
+        else:
+            say(f"  {name} still isn't found. Open a new terminal and rerun setup.")
 
 
 # ---------------------------------------------------------------- setup
@@ -162,6 +258,12 @@ def checkout_commit(checkout):
     return result.stdout.strip() if result.returncode == 0 else None
 
 
+def overlay_current(args):
+    dist = project.FRONTEND_DIST
+    built, _ = project.frontend_build_status(dist)
+    return built and project.build_stamp(dist).is_file() and not args.rebuild
+
+
 def setup_frontend(args):
     checkout, dist = project.FRONTEND_CHECKOUT, project.FRONTEND_DIST
     say("VAL26 overlay")
@@ -194,9 +296,7 @@ def setup_frontend(args):
                          "integrations/val26/observer-reader.patch`. Otherwise regenerate it (see AGENTS.md).")
     say("  ok: patch applied")
 
-    built, _ = project.frontend_build_status(dist)
-    stamped = project.build_stamp(dist).is_file()
-    if built and stamped and not args.rebuild:
+    if overlay_current(args):
         say(f"  ok: overlay already built from this patch ({dist})")
         return
     npm = find_npm(args)
@@ -244,6 +344,12 @@ def setup_postgame():
 def command_setup(args):
     if sys.version_info < (3, 10):
         raise SetupError("Use Python 3.10 or newer (3.12 is recommended on Windows).")
+    needed = ["Tesseract OCR"]
+    if not args.skip_frontend or args.postgame:
+        needed.insert(0, "Git")
+    if not args.skip_frontend and not overlay_current(args):
+        needed.insert(1, "Node.js LTS")
+    install_missing(args, needed)
     if not args.skip_python:
         setup_python(args)
     if not args.skip_frontend:
@@ -279,9 +385,10 @@ def command_doctor(args):
     report("Python environment", VENV_PYTHON.is_file() or bool(args.python),
            args.python or (VENV_PYTHON if VENV_PYTHON.is_file() else "missing; run `python spectra.py setup`"))
     git_path = shutil.which("git")
-    report("Git", bool(git_path), git_path or "not on PATH")
+    offer = "; `python spectra.py setup` can install it with winget" if WINDOWS else ""
+    report("Git", bool(git_path), git_path or "not on PATH" + offer)
     npm = shutil.which(args.npm or "npm")
-    report("npm", bool(npm), npm or f"{args.npm or 'npm'} not found (only needed to build the overlay)")
+    report("npm", bool(npm), npm or f"{args.npm or 'npm'} not found (only needed to build the overlay){offer}")
     checkout = project.FRONTEND_CHECKOUT
     if not (checkout / ".git").exists():
         report("VAL26 checkout", False, f"missing {checkout}; run `python spectra.py setup`")
@@ -326,14 +433,9 @@ def tesseract_flags(reader_args):
     """On Windows, use the Tesseract paths saved in the operator panel."""
     if not WINDOWS:
         return []
-    settings = project.OPERATOR_WORKSPACE / "settings.json"
-    saved = json.loads(settings.read_text(encoding="utf-8")) if settings.is_file() else {}
-    defaults = {"tesseract_library": r"C:\Program Files\Tesseract-OCR\libtesseract-5.dll",
-                "tessdata": r"C:\Program Files\Tesseract-OCR\tessdata"}
     flags = []
-    for key, default in defaults.items():
+    for key, value in saved_tesseract_paths().items():
         flag = "--" + key.replace("_", "-")
-        value = saved.get(key, default)
         if value and flag not in reader_args:
             flags += [flag, value]
     return flags
@@ -374,6 +476,8 @@ def main():
     setup.add_argument("--reinstall", action="store_true", help="rerun npm install before building")
     setup.add_argument("--update-patch", action="store_true",
                        help="replace an older observer-reader patch in the VAL26 checkout")
+    setup.add_argument("-y", "--yes", action="store_true",
+                       help="install missing Git, Node.js or Tesseract with winget without asking (Windows)")
     setup.set_defaults(handler=command_setup)
 
     start = commands.add_parser("start", help="open the operator panel")
@@ -406,6 +510,7 @@ def main():
     if extra and args.command != "replay":
         parser.error("unrecognized arguments: " + " ".join(extra))
     args.reader_args = [part for part in extra if part != "--"]
+    refresh_path()
     try:
         sys.exit(args.handler(args) or 0)
     except SetupError as error:

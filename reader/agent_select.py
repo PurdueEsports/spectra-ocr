@@ -241,7 +241,8 @@ def main():
     parser.add_argument("--confirm-slot", action="append", default=[], metavar="SIDE:SLOT:PLAYER_ID",
                         help="Confirm a card name manually using a player ID from that side")
     parser.add_argument("--allow-fuzzy", action="store_true", help="Allow unique fuzzy name matches when saving")
-    parser.add_argument("--tesseract", default="tesseract", help="Path to the Tesseract executable")
+    parser.add_argument("--tesseract", default="tesseract",
+                        help="Tesseract executable (default: from PATH, or the Windows install folder)")
     parser.add_argument("--language", default="eng")
     args = parser.parse_args()
     if (args.write_roster or args.confirm_slot) and not args.roster:
@@ -252,7 +253,8 @@ def main():
             raise ValueError(f"Cannot read image: {args.image}")
         layout = load_layout(args.layout)
         roster = load_roster(args.roster)["roster"] if args.roster else None
-        results = inspect_frame(frame, layout, PortraitMatcher(args.assets), args.tesseract, args.language, roster)
+        results = inspect_frame(frame, layout, PortraitMatcher(args.assets),
+                                project.tesseract_executable(args.tesseract), args.language, roster)
         if args.confirm_slot:
             confirm_slots(results, roster, args.confirm_slot)
         print(json.dumps({"cards": results}, indent=2, ensure_ascii=True))

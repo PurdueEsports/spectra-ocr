@@ -5,7 +5,9 @@ command-line flag overrides it.
 """
 import hashlib
 import json
+import os
 from pathlib import Path
+import shutil
 
 
 REPO = Path(__file__).resolve().parent.parent
@@ -35,6 +37,25 @@ POSTGAME_GENERATOR = VENDOR / "val-image-generator"
 RELAY_PORT = 8765
 PANEL_PORT = 8766
 OVERLAY_PORT = 8080
+
+# Default UB Mannheim install. Its installer doesn't add Tesseract to PATH.
+WINDOWS_TESSERACT = Path(r"C:\Program Files\Tesseract-OCR")
+
+
+def tesseract_executable(name="tesseract", library=None):
+    """Find the Tesseract CLI on PATH, or on Windows beside its DLL.
+
+    Returns ``name`` unchanged when neither has it, so the caller's error
+    names what was asked for.
+    """
+    found = shutil.which(name)
+    if found:
+        return found
+    if os.name == "nt" and name == "tesseract":
+        beside = (Path(library).parent if library else WINDOWS_TESSERACT) / "tesseract.exe"
+        if beside.is_file():
+            return str(beside)
+    return name
 
 
 def patch_digest():

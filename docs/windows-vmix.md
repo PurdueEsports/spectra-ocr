@@ -19,7 +19,9 @@ gameplay input it already has.
    py -3.12 spectra.py setup
    ```
 
-   Add `--postgame` if you'll render post-game graphics.
+   Add `--postgame` if you'll render post-game graphics. If Git, Node.js or
+   Tesseract is missing, setup offers to install it with winget (`--yes`
+   accepts without asking).
 
    Setup creates `.venv` and installs the requirements, including DXcam. It also
    builds the patched VAL26 overlay into

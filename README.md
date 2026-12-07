@@ -12,18 +12,21 @@ See the fork's [Elastic License 2.0](integrations/val26/LICENSE.md).
 
 ## Quick start (Windows observer PC)
 
-Install these first:
+You need these:
 
 - 64-bit Python 3.12
 - Git
 - Node.js LTS
 - 64-bit Tesseract, with English `eng.traineddata` and its DLL
 
-Then run this from the repository root in PowerShell:
+Install Python first, then run this from the repository root in PowerShell:
 
 ```powershell
 py -3.12 spectra.py setup
 ```
+
+Setup offers to install any of the other three that are missing with winget.
+Pass `--yes` to install them without asking.
 
 Setup does the following:
 
