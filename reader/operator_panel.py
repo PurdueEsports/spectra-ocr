@@ -67,6 +67,22 @@ def project_path(path):
     return REPO / Path(path).expanduser()
 
 
+def tesseract_executable(config):
+    """Find the Tesseract CLI on PATH, or beside the configured DLL.
+
+    The Windows installer doesn't add Tesseract to PATH by default.
+    """
+    name = config["tesseract"]
+    found = shutil.which(name)
+    if found:
+        return found
+    if os.name == "nt" and name == DEFAULTS["tesseract"] and config["tesseract_library"]:
+        beside = project_path(config["tesseract_library"]).with_name("tesseract.exe")
+        if beside.is_file():
+            return str(beside)
+    return str(project_path(name))
+
+
 class PostgameJob:
     def __init__(self, roster, config):
         self.roster = roster
@@ -457,8 +473,7 @@ class Operator:
             return str(path)
 
         def tesseract_version():
-            executable = self.config["tesseract"]
-            executable = shutil.which(executable) or str(project_path(executable))
+            executable = tesseract_executable(self.config)
             result = subprocess.run([executable, "--version"], capture_output=True, text=True, timeout=5)
             if result.returncode:
                 raise RuntimeError("Tesseract executable returned an error")
@@ -543,7 +558,7 @@ class Operator:
         roster = load_roster(path)["roster"]
         layout = load_layout(project_path(config["layout"]))
         matcher = PortraitMatcher(project_path(config["assets"]))
-        executable = shutil.which(config["tesseract"]) or str(project_path(config["tesseract"]))
+        executable = tesseract_executable(config)
         cards = inspect_frame(frame, layout, matcher, executable, "eng", roster)
         if not cv2.imwrite(str(self.preview), frame):
             raise OSError("Could not save the local screenshot preview")
@@ -705,8 +720,9 @@ def print_check(panel):
         results.append({"label": "Relay port", "ok": False, "detail": relay_error})
     for result in results:
         print(f"  [{'ok' if result['ok'] else 'FAIL'}] {result['label']}: {result['detail']}", flush=True)
-    if any("in use" in str(result["detail"]).lower() or "address already" in str(result["detail"]).lower()
-           for result in results if not result["ok"]):
+    port_clash = ("in use", "address already", "only one usage")  # Linux/macOS, Windows
+    if any(clash in str(result["detail"]).lower() for result in results if not result["ok"]
+           for clash in port_clash):
         print("  A port in use may just mean the panel is already running.", flush=True)
     return 0 if all(result["ok"] for result in results) else 1
 

@@ -323,8 +323,10 @@ Build and test in a local fork checkout at
 `3f82fd7b013f04ed84c2d20fece83f52ffd2560e`, the `VAL26_COMMIT` in
 [`project.py`](../reader/project.py). `python spectra.py setup` creates
 `vendor/Spectra-Frontend-VAL26` with the patch applied. Edit the fork there.
-Regenerate the patch from bash (Git Bash on Windows), because the checkout uses
-CRLF line endings. If the patch creates files, use
+Regenerate the patch from bash (Git Bash on Windows): Windows PowerShell's `>`
+writes UTF-16, which `git apply` can't read. `.gitattributes` marks `*.patch`
+as binary so Git doesn't convert its LF line endings to CRLF on Windows
+checkouts, which would also break `git apply`. If the patch creates files, use
 `git add -N` for those files so they appear in the diff. Regenerate the patch
 only after checking the diff contains the intended changes:
 

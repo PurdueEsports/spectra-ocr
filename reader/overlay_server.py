@@ -73,9 +73,13 @@ def make_handler(feed, frontend_dist, postgame_page, postgame_dir):
             if path == "/postgame/latest.png":
                 return postgame_dir / "latest.png"
             try:
-                candidate = (frontend_dist / unquote(path).lstrip("/")).resolve()
-                if candidate.is_relative_to(frontend_dist) and candidate.is_file():
-                    return candidate
+                candidate = frontend_dist / unquote(path).lstrip("/")
+                # Check before resolving: on Windows, a request for a drive or
+                # \\host\share path would otherwise make resolve() touch it.
+                if candidate.is_relative_to(frontend_dist):
+                    candidate = candidate.resolve()
+                    if candidate.is_relative_to(frontend_dist) and candidate.is_file():
+                        return candidate
             except (OSError, ValueError):
                 pass
             return frontend_dist / "index.html"

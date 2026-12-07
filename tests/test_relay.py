@@ -157,7 +157,7 @@ class RelayCommandTests(unittest.TestCase):
 
     def test_replay_streams_fixture_in_capture_order(self):
         _, port = self.start("--replay", FIXTURES / "events.jsonl", "--speed", "40", "--roster", EXAMPLE_ROSTER)
-        expected = [json.loads(line) for line in (FIXTURES / "events.jsonl").read_text().splitlines()]
+        expected = [json.loads(line) for line in (FIXTURES / "events.jsonl").read_text(encoding="utf-8").splitlines()]
         with EventStream(port) as stream:
             self.assertEqual([event["type"] for event in stream.take(2)], ["reader_reset", "roster"])
             self.assertEqual(stream.take(len(expected)), expected)

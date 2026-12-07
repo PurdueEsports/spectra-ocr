@@ -2,6 +2,7 @@ from http.client import HTTPConnection
 from pathlib import Path
 import tempfile
 import unittest
+from urllib.parse import quote
 
 from tests.support import EventStream, free_port
 
@@ -70,7 +71,9 @@ class OverlayServerTests(unittest.TestCase):
         self.assertEqual(body, b"console.log('overlay');")
 
     def test_paths_cannot_leave_the_build(self):
-        for path in ("/../secret.txt", "/%2e%2e/secret.txt", "/assets/../../secret.txt", "/..%2fsecret.txt"):
+        secret = quote((self.dist.parent.parent / "secret.txt").as_posix())
+        for path in ("/../secret.txt", "/%2e%2e/secret.txt", "/assets/../../secret.txt", "/..%2fsecret.txt",
+                     "/..%5csecret.txt", "/assets%5c..%5c..%5csecret.txt", "/" + secret.lstrip("/")):
             with self.subTest(path=path):
                 _, body = self.request(path)
                 self.assertNotIn(b"outside the build", body)

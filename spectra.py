@@ -71,21 +71,24 @@ def runtime_python(args):
     raise SetupError("No .venv found. Run `python spectra.py setup` first, or pass --python.")
 
 
-def git(*arguments, check=True, quiet=False):
+def git(*arguments, check=True, quiet=False, binary=False):
     git_path = shutil.which("git")
     if not git_path:
         raise SetupError("Git is not on PATH. Install Git for Windows, then open a new terminal.")
     command = [git_path, *map(str, arguments)]
     if not quiet:
         say("  > git " + " ".join(map(str, arguments)))
-    result = subprocess.run(command, capture_output=quiet, text=True)
+    # Git writes UTF-8; Windows would otherwise decode it with the ANSI code page.
+    text = {} if binary else {"encoding": "utf-8", "errors": "replace"}
+    result = subprocess.run(command, capture_output=quiet, **text)
     if check and result.returncode:
         raise SetupError(f"git {arguments[0]} failed with exit code {result.returncode}")
     return result
 
 
 def find_npm(args):
-    npm = args.npm or shutil.which("npm")
+    # On Windows, subprocess only finds npm.cmd through a full path.
+    npm = shutil.which(args.npm or "npm") or args.npm
     if not npm:
         hint = (" If you use fnm, run `fnm env --use-on-cd | Out-String | Invoke-Expression` "
                 "in this PowerShell first." if WINDOWS else "")
@@ -124,7 +127,8 @@ def patch_state(checkout):
 
     'applied' or 'clean' (ready to apply); 'outdated' when only the patch's
     files differ from the pinned commit, as after pulling a newer patch;
-    'conflict' when other files are edited too.
+    'conflict' when other files are edited too; 'broken' when the checkout
+    is unmodified and the patch still doesn't apply.
     """
     patch = project.VAL26_PATCH
     if git("-C", checkout, "apply", "--reverse", "--check", patch, check=False, quiet=True).returncode == 0:
@@ -132,6 +136,8 @@ def patch_state(checkout):
     if git("-C", checkout, "apply", "--check", patch, check=False, quiet=True).returncode == 0:
         return "clean"
     changed = changed_files(checkout)
+    if not changed:
+        return "broken"
     return "outdated" if changed and changed <= patch_files() else "conflict"
 
 
@@ -140,8 +146,8 @@ def reset_patch_files(checkout):
     files = sorted(changed_files(checkout) & patch_files())
     backup = checkout.with_name(checkout.name + ".before-reset.patch")
     git("-C", checkout, "add", "--intent-to-add", "--", *files, quiet=True)
-    diff = git("-C", checkout, "diff", "HEAD", "--", *files, quiet=True).stdout
-    backup.write_text(diff, encoding="utf-8", newline="\n")
+    diff = git("-C", checkout, "diff", "HEAD", "--", *files, quiet=True, binary=True).stdout
+    backup.write_bytes(diff)
     say(f"  saved the previous changes to {backup}")
     git("-C", checkout, "reset", "-q", "--", *files)
     for name in files:
@@ -182,6 +188,10 @@ def setup_frontend(args):
                          "the patch's files. If you're developing the overlay there, regenerate the patch "
                          "(see AGENTS.md). Otherwise save any work, run `git checkout -- .` and "
                          "`git clean -fd` in it, and rerun setup.")
+    elif state == "broken":
+        raise SetupError(f"{project.VAL26_PATCH} doesn't apply to the unmodified pinned commit. If Git "
+                         "converted its line endings to CRLF, delete it and run `git checkout -- "
+                         "integrations/val26/observer-reader.patch`. Otherwise regenerate it (see AGENTS.md).")
     say("  ok: patch applied")
 
     built, _ = project.frontend_build_status(dist)
@@ -270,8 +280,8 @@ def command_doctor(args):
            args.python or (VENV_PYTHON if VENV_PYTHON.is_file() else "missing; run `python spectra.py setup`"))
     git_path = shutil.which("git")
     report("Git", bool(git_path), git_path or "not on PATH")
-    npm = args.npm or shutil.which("npm")
-    report("npm", bool(npm), npm or "not on PATH (only needed to build the overlay)")
+    npm = shutil.which(args.npm or "npm")
+    report("npm", bool(npm), npm or f"{args.npm or 'npm'} not found (only needed to build the overlay)")
     checkout = project.FRONTEND_CHECKOUT
     if not (checkout / ".git").exists():
         report("VAL26 checkout", False, f"missing {checkout}; run `python spectra.py setup`")
@@ -282,7 +292,8 @@ def command_doctor(args):
         report("Observer-reader patch", state == "applied",
                {"applied": "applied", "clean": "not applied; run setup",
                 "outdated": "an older version is applied; run `python spectra.py setup --update-patch`",
-                "conflict": "conflicts with other edits in the checkout"}[state])
+                "conflict": "conflicts with other edits in the checkout",
+                "broken": "doesn't apply to the pinned commit; check its line endings"}[state])
     say()
     say("Operator panel checks")
     try:
