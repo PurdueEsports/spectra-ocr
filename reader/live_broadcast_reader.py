@@ -15,6 +15,7 @@ import cv2
 import numpy as np
 
 from extract_broadcast_frame import FORMATS, PURDUE_CLOCK_1440P, REFERENCE, extract, match_icon, template_masks
+import project
 from windows_capture import DesktopCapture, dxcam_module
 
 
@@ -518,8 +519,10 @@ def main():
     parser.add_argument("--capture-fps", type=int, default=60, help="Windows desktop capture polling rate")
     parser.add_argument("--list-displays", action="store_true", help="List Windows DXcam adapters and displays")
     parser.add_argument("--check-capture", action="store_true", help="Report the selected Windows display's frame dimensions")
-    parser.add_argument("--assets", type=Path)
-    parser.add_argument("--spike-template", type=Path)
+    parser.add_argument("--assets", type=Path, default=project.ASSETS,
+                        help="VAL26 public/assets directory (default: the checkout from spectra.py setup)")
+    parser.add_argument("--spike-template", type=Path, default=project.SPIKE_TEMPLATE,
+                        help="Planted-spike icon (default: the bundled template)")
     parser.add_argument("--layout", choices=("broadcast", "purdue"), default="purdue")
     parser.add_argument("--events-only", action="store_true", help="Skip scoreboard OCR")
     parser.add_argument("--scoreboard-hz", type=float, default=4)
@@ -545,8 +548,10 @@ def main():
         parser.error("Desktop capture requires nonnegative adapter and display indexes and a positive FPS")
     if args.check_capture and args.desktop is None:
         parser.error("--check-capture requires --desktop")
-    if not args.check_capture and (args.assets is None or args.spike_template is None):
-        parser.error("--assets and --spike-template are required to read gameplay")
+    if not args.check_capture and not args.assets.is_dir():
+        parser.error(f"Cannot find the VAL26 assets at {args.assets}. Run `python spectra.py setup` or pass --assets")
+    if not args.check_capture and not args.spike_template.is_file():
+        parser.error(f"Cannot find the spike template at {args.spike_template}")
     if args.scoreboard_hz <= 0:
         parser.error("--scoreboard-hz must be positive")
 

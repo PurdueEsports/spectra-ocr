@@ -23,7 +23,7 @@ http://:8080 {
 	}
 
 	handle {
-		root * "{$SPECTRA_FRONTEND_DIST:./work/Spectra-Frontend-VAL26/dist/spectra-frontend/browser}"
+		root * "{$SPECTRA_FRONTEND_DIST:./vendor/Spectra-Frontend-VAL26/dist/spectra-frontend/browser}"
 		try_files {path} /index.html
 		file_server
 	}

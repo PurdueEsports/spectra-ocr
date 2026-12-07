@@ -10,9 +10,11 @@ API calls.
 ```mermaid
 flowchart LR
     Capture["Observer capture or video"] --> Reader["OpenCV and Tesseract reader"]
-    Reader -->|"JSONL on stdout"| Relay["Loopback SSE relay"]
-    Roster["Optional manual roster"] --> Relay
-    Relay -->|"Reader events"| Merge["VAL26 ObserverReaderState"]
+    Reader -->|"JSONL on stdout"| Feed["Operator panel LiveFeed"]
+    Roster["Manual or reviewed roster"] --> Feed
+    Feed --> Relay["Loopback SSE relay :8765"]
+    Feed --> Server["LAN overlay server :8080"]
+    Server -->|"Overlay files and /events"| Merge["VAL26 ObserverReaderState"]
     Spectra["Spectra Client and Server"] -->|"Teams, branding, and series state"| Merge
     Merge --> Overlay["VAL26 match overlay"]
     Veto["Spectra map-ban socket"] --> Overlay
@@ -23,10 +25,39 @@ flowchart LR
 | [`reader/live_broadcast_reader.py`](../reader/live_broadcast_reader.py) | Capture loop, scoreboard scheduling, persistent OCR, and time-sensitive event detectors |
 | [`reader/extract_broadcast_frame.py`](../reader/extract_broadcast_frame.py) | Crop coordinates, field formats, weapon and armor masks, and round-history icons |
 | [`reader/agent_select.py`](../reader/agent_select.py) | Offline agent-select portrait and player-label matching for roster preparation |
-| [`reader/reader_relay.py`](../reader/reader_relay.py) | Roster validation, live fan-out, and timed replay via Server-Sent Events |
-| [`reader/operator_panel.py`](../reader/operator_panel.py) | Local browser controls for the reader and relay, diagnostics, and manual roster review |
+| [`reader/reader_relay.py`](../reader/reader_relay.py) | Roster validation, the `LiveFeed` cache and fan-out, timed replay via Server-Sent Events, and the standalone relay CLI |
+| [`reader/overlay_server.py`](../reader/overlay_server.py) | LAN server for vMix: the built overlay with SPA fallback, `/events` from the feed, and `/postgame` |
+| [`reader/operator_panel.py`](../reader/operator_panel.py) | Local browser controls, the reader subprocess, the in-process relay and overlay server, diagnostics, and roster review |
+| [`reader/project.py`](../reader/project.py) | Default paths and ports, the pinned VAL26 commit, and the overlay build stamp |
+| [`spectra.py`](../spectra.py) | Launcher: setup, start, doctor, demo, replay and test |
 | [`integrations/val26/observer-reader.patch`](../integrations/val26/observer-reader.patch) | Frontend subscription, state merge, and display changes |
 | [`demo/server.cjs`](../demo/server.cjs) | Mock Spectra Socket.IO server, timed reader events or a forwarded live relay, and demo HTTP routes |
+| [`tests/`](../tests) | Standard-library `unittest` suite for the relay, overlay server, panel and launcher helpers |
+
+### Processes and ports
+
+`python spectra.py start` runs one operator panel process. That process owns:
+
+| Server | Default bind | Purpose |
+| --- | --- | --- |
+| Panel UI | `127.0.0.1:8766` | Operator controls. It's loopback only. |
+| Relay | `127.0.0.1:8765` | The same SSE stream as the standalone relay, for Caddy, the demo and `curl`. |
+| Overlay server | LAN IP from settings (`127.0.0.1` when blank), port 8080 | Serves vMix the built overlay, `/events`, `/postgame` and `/postgame/latest.png`. |
+
+The reader runs as a subprocess. The panel reads the reader's stdout into a
+`LiveFeed`, so the relay and the overlay server share one cache and history. The
+servers keep running between reader sessions, which means current-map changes
+and held state reach the overlay while no reader runs.
+
+All three servers use `ExclusiveServer`. On Windows it sets
+`SO_EXCLUSIVEADDRUSE`, because plain `SO_REUSEADDR` there would let a second
+panel or Caddy share a port without an error. A port conflict is reported in
+the panel and in `doctor`.
+
+Setup writes `spectra-ocr-build.json` next to the built overlay directory. The
+file records the patch digest and the commit, and the panel's **Overlay build**
+check compares it with the current patch. That check warns when the patch has
+changed since the last build.
 
 ## Agent-select roster preparation
 
@@ -37,9 +68,7 @@ candidates against the roster for that side. Use `"agent": "Unknown"` in the
 manual input roster for picks that haven't been entered yet.
 
 ```bash
-python reader/agent_select.py captures/agent-select.png \
-  --assets work/Spectra-Frontend-VAL26/public/assets \
-  --roster roster.local.json
+python reader/agent_select.py captures/agent-select.png --roster roster.local.json
 ```
 
 The JSON report includes side, top-to-bottom select slot, name candidates, and
@@ -227,7 +256,7 @@ map list, logos, and series score still come from the production feed.
   display is generic. Overtime, automatic map reset, and automatic series
   advancement are still unverified or unimplemented.
 - **Combat details.** An unambiguously matched victim can be marked dead.
-  Kill-feed OCR adds trailing marks ("duck *;", "Hammey —") and spaces guild
+  Kill-feed OCR adds trailing marks ("Rook *;", "Marlow —") and spaces guild
   tags unevenly, so after an exact match fails the overlay compares letters
   and digits only. It accepts one unique roster player whose name or alias of
   four or more characters appears in the text, or whose name of six or more
@@ -239,24 +268,38 @@ map list, logos, and series score still come from the production feed.
 
 ## Validation
 
-Use the [README](../README.md) to set up dependencies and run the synthetic
-demo. The demo exercises the browser integration with fictional teams and a
-22-second sequence. It checks data wiring, while private recordings exercise OCR
-and geometry.
+Run `python spectra.py test` for the automated suite. It covers relay replay and
+live fan-out, the overlay server's routes, caching and path handling, and the
+panel's server lifecycle. The panel tests need OpenCV, so run them with the
+project `.venv`. The synthetic demo (`python spectra.py demo`) exercises the
+browser integration with fictional teams and a 22-second sequence. It checks
+data wiring, while private recordings exercise OCR and geometry.
 
-### Recorded baselines
+To compare detector output before and after a change, replay the same clip with
+the panel's detector flags. Then compare the non-scoreboard events. Scoreboard
+snapshots finish asynchronously, so their timing can shift slightly between
+runs.
 
-Original clips are kept locally. Their extracted streams under `outputs/` are
-ignored by Git. On another checkout, use your own clips to reproduce the same
-cases and record the HUD profile, resolution, and frame rate.
+```bash
+python spectra.py replay recordings/clip.mp4 --out before.jsonl
+python spectra.py replay recordings/clip.mp4 --out after.jsonl
+```
 
-| Local replay | Expected result on the original clip |
+### Calibration cases
+
+The detectors were calibrated on private observer recordings, which aren't
+part of this repository. Reproduce these cases with your own clips, and record
+the HUD profile, resolution and frame rate of each.
+
+| Case | Result on the calibration clip |
 | --- | --- |
-| `tab-open-clip.jsonl` | Score remains 2–5. Purdue visibility becomes false at 42.0 s. No new scoreboard captures after Tab closes. |
-| `killfeed-calibration.jsonl` | Five visible kills, each emitted once. In order the weapon matches were Phantom, Phantom, Odin, Phantom, Bucky. Names in the calibration output were reviewed separately. |
-| `round-win-calibration.jsonl` | One plant at 11.267 s and one round win at 56.550 s, updating 7–9 to 8–9. Those were about 17 ms and 100 ms after the first visible cue in that replay. |
-| `health-bar-replay.jsonl` | Short red fill around 18.0 s reads as roughly 0.1. Unreadable slots remain `null`. |
-| `combined-reader-replay.jsonl` | The `clip` field selects `tab`, `kills`, or `combat` output with all detectors enabled. Use `reader_relay.py --replay` with `--clip` to replay one of them. |
+| Tab open, then closed | Score remains 2–5. Purdue visibility becomes false at 42.0 s. No new scoreboard captures after Tab closes. |
+| Kill feed | Five visible kills, each emitted once. In order the weapon matches were Phantom, Phantom, Odin, Phantom, Bucky. Names were reviewed separately. |
+| Plant and round win | One plant at 11.267 s and one round win at 56.550 s, updating 7–9 to 8–9. Those were about 17 ms and 100 ms after the first visible cue in that replay. |
+| Health bars | Short red fill around 18.0 s reads as roughly 0.1. Unreadable slots remain `null`. |
+
+A replay file can hold several clips, each tagged with a `clip` field. Use
+`reader_relay.py --replay FILE --clip NAME` to serve one of them.
 
 When refining a detector, include controls such as Tab closed, a row staying on
 screen, and a HUD hidden by a menu. Check misses, false positives, and duplicate
@@ -277,17 +320,27 @@ node --check demo/server.cjs
 ### Updating the VAL26 patch
 
 Build and test in a local fork checkout at
-`3f82fd7b013f04ed84c2d20fece83f52ffd2560e`. Apply the existing patch to a clean
-checkout first, then edit the fork. If the patch creates files, use
+`3f82fd7b013f04ed84c2d20fece83f52ffd2560e`, the `VAL26_COMMIT` in
+[`project.py`](../reader/project.py). `python spectra.py setup` creates
+`vendor/Spectra-Frontend-VAL26` with the patch applied. Edit the fork there.
+Regenerate the patch from bash (Git Bash on Windows), because the checkout uses
+CRLF line endings. If the patch creates files, use
 `git add -N` for those files so they appear in the diff. Regenerate the patch
 only after checking the diff contains the intended changes:
 
 ```bash
-git -C work/Spectra-Frontend-VAL26 diff --check
-git -C work/Spectra-Frontend-VAL26 diff HEAD > integrations/val26/observer-reader.patch
-git -C work/Spectra-Frontend-VAL26 apply --reverse --check ../../integrations/val26/observer-reader.patch
-npm --prefix work/Spectra-Frontend-VAL26 run build
+git -C vendor/Spectra-Frontend-VAL26 diff --check
+git -C vendor/Spectra-Frontend-VAL26 diff HEAD > integrations/val26/observer-reader.patch
+git -C vendor/Spectra-Frontend-VAL26 apply --reverse --check ../../integrations/val26/observer-reader.patch
+python spectra.py setup --skip-python --rebuild
 ```
+
+The rebuild runs `npm run build` inside the checkout. This revision's lockfile
+is out of sync with `package.json`, so setup installs dependencies with
+`npm install --package-lock=false`. When the patch in this repository changes,
+update an existing checkout with `python spectra.py setup --update-patch`. That
+command first saves the checkout's previous diff to
+`vendor/Spectra-Frontend-VAL26.before-reset.patch`.
 
 Also run `git apply --check` against a clean checkout at the pinned commit.
 Use the demo to verify the board-to-combat-to-buy transition, series branding

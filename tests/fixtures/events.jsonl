@@ -1,0 +1,5 @@
+{"time": 0.0, "type": "scoreboard_visibility", "visible": false}
+{"time": 0.2, "type": "round_clock", "seconds": 98}
+{"time": 0.4, "type": "hud_score", "score": [3, 2], "spike_planted": false}
+{"time": 0.6, "type": "kill_feed_candidate", "victim": {"slot": "right_2", "name": null}}
+{"time": 0.8, "type": "round_won", "score": [4, 2]}

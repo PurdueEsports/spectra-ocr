@@ -18,8 +18,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
 if (!$Roster) { $Roster = Join-Path $repo 'roster.local.json' }
-if (!$Assets) { $Assets = Join-Path $repo 'work/Spectra-Frontend-VAL26/public/assets' }
-if (!$SpikeTemplate) { $SpikeTemplate = Join-Path $repo 'work/Live-Valorant-Overlay/app/templates/spike_templates/cropped_spike.png' }
+if (!$Assets) { $Assets = Join-Path $repo 'vendor/Spectra-Frontend-VAL26/public/assets' }
+if (!$SpikeTemplate) { $SpikeTemplate = Join-Path $repo 'reader/templates/spike.png' }
 if (!$Python) { $Python = Join-Path $repo '.venv/Scripts/python.exe' }
 
 $reader = Join-Path $repo 'reader/live_broadcast_reader.py'

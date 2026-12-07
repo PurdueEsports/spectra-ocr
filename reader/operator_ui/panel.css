@@ -53,6 +53,12 @@ dl { margin: 0; }
 dl div { display: grid; grid-template-columns: 110px 1fr; gap: 4px; margin: 4px 0; }
 dt { color: var(--secondary); }
 dd { margin: 0; overflow-wrap: anywhere; }
+.links { margin-top: 8px; }
+.links div { grid-template-columns: 120px 1fr; }
+.links code { font: .86rem/1.55 ui-monospace, monospace; user-select: all; }
+.copy { padding: 1px 9px; margin-left: 8px; font-size: .8rem; }
+fieldset { border: 1px solid var(--line); border-radius: 7px; padding: 8px 10px 10px; display: grid; gap: 10px; }
+legend { font-size: .9rem; font-weight: 600; padding: 0 4px; }
 pre { font: .86rem/1.55 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere;
   max-height: 220px; overflow: auto; padding: 8px; color: #d5ddeb; background: #121821; border-radius: 5px; }
 summary { cursor: pointer; font-weight: 600; }

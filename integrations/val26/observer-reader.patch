@@ -468,7 +468,7 @@ index 0000000..a17c7ab
 +
 +  /**
 +   * Kill-feed OCR rarely reads a name exactly: it adds trailing marks
-+   * ("duck *;", "Hammey —"), spaces guild tags unevenly, and misreads letters.
++   * ("Rook *;", "Marlow —"), spaces guild tags unevenly, and misreads letters.
 +   * Fall back to one unique roster player whose name or alias the text contains
 +   * or nearly equals.
 +   */

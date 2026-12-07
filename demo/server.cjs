@@ -9,7 +9,7 @@ const { existsSync, readFileSync } = require("node:fs");
 const { isIP } = require("node:net");
 const path = require("node:path");
 
-const frontend = path.resolve(process.argv[2] || path.join(__dirname, "../work/Spectra-Frontend-VAL26"));
+const frontend = path.resolve(process.argv[2] || path.join(__dirname, "../vendor/Spectra-Frontend-VAL26"));
 const port = Number(process.argv[3] || 48765);
 const host = process.env.SPECTRA_LAN_IP || "127.0.0.1";
 if (!isIP(host)) {

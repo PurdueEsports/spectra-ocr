@@ -48,6 +48,18 @@
     </form>
   </section>
 
+  <section class="card">
+    <h2>vMix browser inputs</h2>
+    <p id="overlay-note">Starting the overlay server…</p>
+    <dl class="links">
+      <div><dt>Match overlay</dt><dd><code id="overlay-match">—</code>
+        <button type="button" class="copy" data-copy="overlay-match" hidden>Copy</button></dd></div>
+      <div><dt>Post-game</dt><dd><code id="overlay-postgame">—</code>
+        <button type="button" class="copy" data-copy="overlay-postgame" hidden>Copy</button></dd></div>
+      <div><dt>Event clients</dt><dd id="clients">—</dd></div>
+    </dl>
+  </section>
+
   <div class="columns">
     <section class="card">
       <h2>Agent select</h2>
@@ -72,7 +84,7 @@
             <a id="postgame-link" download hidden>Download PNG</a></dd></div></dl>
         <h3>Recent events</h3>
         <pre id="events">Waiting for events.</pre>
-        <details><summary>Reader and relay logs</summary><pre id="logs">No logs yet.</pre></details>
+        <details><summary>Reader logs</summary><pre id="logs">No logs yet.</pre></details>
       </section>
       <details class="card settings">
         <summary>Reader settings</summary>
@@ -90,6 +102,15 @@
             <label>Capture FPS<input type="number" name="fps" min="1" max="240" required></label>
             <label>Relay port<input type="number" name="relay_port" min="1" max="65535" required></label>
           </div>
+          <fieldset>
+            <legend>Overlay server for vMix</legend>
+            <div class="field-grid">
+              <label>This PC's LAN IP <span class="secondary">(blank: this PC only)</span>
+                <input name="lan_ip" placeholder="192.168.1.50" inputmode="decimal"></label>
+              <label>Overlay port<input type="number" name="overlay_port" min="1" max="65535" required></label>
+            </div>
+            <label>Built overlay directory<input name="frontend_dist" required></label>
+          </fieldset>
           <label>Replay video <span class="secondary">(optional)</span><input name="video" placeholder="Blank uses the Windows desktop"></label>
           <label><input type="checkbox" name="postgame_enabled"> Generate a graphic after each live map</label>
           <label>Post-game Riot tag <span class="secondary">(optional)</span>
@@ -105,8 +126,9 @@
           </label>
           <label>Spectra group code <span class="secondary">(optional)</span>
             <input name="postgame_group_code" placeholder="Group code from the overlay URL">
-            <span class="secondary">Use the team names that Spectra sends for this group.</span>
+            <span class="secondary">Fills the overlay link and uses the team names that Spectra sends for this group.</span>
           </label>
+          <label>Post-game generator checkout<input name="postgame_generator"></label>
           <button type="submit" id="save-settings">Save settings</button>
         </form>
       </details>

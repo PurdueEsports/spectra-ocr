@@ -1,88 +1,210 @@
-# Windows observer PC and vMix
+# Show-day guide: Windows observer PC and vMix
 
-Run VALORANT and the OCR reader in the same signed-in Windows desktop session.
-The reader takes frames from the display through DXcam's Desktop Duplication
-backend. vMix runs on the other machine and composites the web overlay over its
-existing gameplay input.
+VALORANT, the reader and the operator panel all run on the Windows observer PC,
+in the same signed-in desktop session. The reader captures the display through
+DXcam's Desktop Duplication backend. vMix runs on another machine. It loads the
+overlay from the panel as a Web Browser input and composites it over the
+gameplay input it already has.
 
-## Prepare the Windows observer PC
+## One-time setup
 
-1. Install 64-bit CPython 3.12 or 3.13, PowerShell 7.4+, and a 64-bit Tesseract
-   installation with an English `eng.traineddata` file and a shared DLL. The
-   script takes the actual DLL and `tessdata` directory paths on that machine.
-2. From the repository root, install the Python dependencies and prepare the
-   patched VAL26 frontend using the [README](../README.md). The Windows
-   requirement installs DXcam automatically. Keep the built frontend on this
-   PC if it will serve the vMix browser.
-3. Copy `examples/roster.json` to `roster.local.json`, then enter the tournament
-   roster in HUD order. The launcher expects this file unless given `-Roster`.
-   For known teams, you can use a
-   [locked agent-select screenshot](architecture.md#agent-select-roster-preparation)
-   to fill agent picks before starting the map.
-4. Put the observer view on the selected 16:9 display. Start with borderless
-   fullscreen and a 1920×1080 observer HUD. The reader supports coordinates
-   scaled to 2560×1440, which still needs a live calibration check. Stay in the
-   signed-in desktop session so the reader sees the game during production.
+1. Install the following:
+   - 64-bit CPython 3.12 or 3.13;
+   - Git for Windows;
+   - Node.js LTS;
+   - 64-bit Tesseract with the English `eng.traineddata` and its shared DLL.
+2. From the repository root, run:
+
+   ```powershell
+   py -3.12 spectra.py setup
+   ```
+
+   Add `--postgame` if you'll render post-game graphics.
+
+   Setup creates `.venv` and installs the requirements, including DXcam. It also
+   builds the patched VAL26 overlay into
+   `vendor/Spectra-Frontend-VAL26/dist/spectra-frontend/browser`. Rerun setup
+   after pulling changes. It rebuilds the overlay only when the patch changed.
+
+3. Edit `assets/config/config.json` in that built directory. Set Spectra's real
+   `serverEndpoint` and `mapbanEndpoint`. These must be reachable from the
+   **vMix** PC, because the browser makes those connections. Setup keeps your
+   edited config when it rebuilds.
+4. Allow inbound TCP 8080 in Windows Firewall, on the production network only.
+   Anyone who can reach the port can view the overlay and its event stream.
+5. Find the capture display:
+
+   ```powershell
+   .\.venv\Scripts\python.exe reader\live_broadcast_reader.py --list-displays
+   .\.venv\Scripts\python.exe reader\live_broadcast_reader.py --desktop 0 --check-capture
+   ```
+
+   Note the DXcam adapter and display indexes. `--check-capture` only confirms
+   that a frame arrives. Check that it shows VALORANT later, with Tab open in an
+   observer match.
+
+6. Run `.venv\Scripts\python.exe spectra.py doctor`. Every line should read
+   `[ok]` except settings you haven't filled in yet.
+
+Put the observer view on the selected 16:9 display. Use borderless fullscreen
+with a 1920×1080 observer HUD. Coordinates scale to 2560×1440, but that hasn't
+had a live calibration check yet.
+
+## Start the panel
+
+Double-click **Start Spectra OCR.cmd**, or run:
 
 ```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe reader\live_broadcast_reader.py --list-displays
-.\.venv\Scripts\python.exe reader\live_broadcast_reader.py --desktop 0 --check-capture
+.\.venv\Scripts\python.exe spectra.py start
 ```
 
-Use the reported DXcam device/output indexes for multiple monitors or GPUs.
-`--check-capture` acquires a frame and reports its dimensions. It cannot confirm
-that the selected display is showing VALORANT. To test that, open Tab in an
-observer match and verify that the roster and score appear in the overlay.
+The panel opens at http://127.0.0.1:8766/ and keeps running until you close the
+console window. While it's open, it also runs two servers:
 
-## Local operator panel
+- the relay, on `127.0.0.1:8765`;
+- the vMix overlay server, on port 8080.
 
-From the repository root, start the operator panel on the reader PC:
+The relay keeps running between maps, so the overlay stays connected.
+
+In **Reader settings**:
+
+1. Check the Tesseract paths, the adapter and display indexes, and the capture
+   FPS.
+2. Under **Overlay server for vMix**, enter this PC's production LAN IP. Leave it
+   blank to serve this PC only.
+3. Optionally, enter the **Spectra group code** so the vMix links include it.
+4. Click **Save settings**, then **Check setup**.
+
+**vMix browser inputs** lists the URLs to copy:
+
+| Input | URL |
+| --- | --- |
+| Match overlay | `http://LAN-IP:8080/overlay?groupCode=YOUR_GROUP&reader=%2Fevents` |
+| Post-game graphic | `http://LAN-IP:8080/postgame` |
+
+On the vMix PC:
+
+1. Open the match overlay URL in a regular browser to check reachability and
+   data.
+2. Add it under **Add Input → Web Browser** at the production canvas size, for
+   example 1920×1080. The canvas size can differ from the game capture size.
+3. Place it over the gameplay input with vMix's overlay controls.
+
+The panel also shows how many browsers are connected.
+
+## Each map
+
+1. **Roster.** At locked agent select, click **Capture display in 3 s** and
+   switch to the game. You can also use **Load screenshot**. Review the ten
+   player and agent choices, then click **Save reviewed roster**. This keeps the
+   gameplay HUD slot order already in the roster. The preview, OCR candidates
+   and portrait scores stay on this PC. You can also edit `roster.local.json` by
+   hand:
+   - list both teams in HUD left-to-right order;
+   - list each team's five players in portrait order;
+   - mark exactly one team as starting on attack;
+   - use unique numeric IDs and Spectra's agent asset keys;
+   - add known OCR misreads as aliases, because Tab rows need an exact
+     normalized name or alias match.
+2. **Current map.** Choose the map and click **Apply map**. The overlay updates
+   immediately, even while the reader is stopped, and the choice is saved for
+   later sessions. **Use Spectra map** clears the override. Spectra still
+   supplies past and future maps, vetoes and the series score.
+3. **Start reader** for the first map. For later maps, use **Start new map**,
+   which clears the score, stats and round history. This includes back-to-back
+   maps with the same name.
+4. **Stop** holds the last score, stats and history on the overlay. **Start
+   reader** resumes them if the map and HUD roster slots still match. A
+   different map, roster, slot order or replay video always starts clean.
+
+Stop the reader before capturing the desktop from the panel. Screenshot upload
+works at any time. A saved roster takes effect at the next start.
+
+The panel shows the score, Tab visibility, event counts and **Reader logs**. If
+**Replay video** has a path in it, the panel processes that file as fast as it
+can instead of capturing the desktop. Clear it before the show.
+
+To watch the raw event stream on the reader PC, run:
 
 ```powershell
-.\.venv\Scripts\python.exe reader\operator_panel.py
+curl.exe -N http://127.0.0.1:8765/events
 ```
 
-Open `http://127.0.0.1:8766/` on that PC. Fill in **Reader settings**, save, then
-use **Check setup**. **Capture display in 3 s** gives you time to switch to the
-locked agent-select screen. Alternatively, load a PNG or JPEG screenshot. The
-preview, OCR candidates, and portrait scores stay on the reader PC. Review the
-ten player/agent selections and save the roster for the next start. This
-preserves your existing gameplay HUD slot order.
+You should get a reset and the roster as soon as you connect. With Tab closed,
+you still get kills, spike plants, round wins and top-HUD clock samples. Open
+Tab to add scoreboard snapshots.
 
-The panel starts the relay when it opens and keeps it running until the panel
-closes, so the overlay stays connected between matches. Use **Start reader**
-and **Stop** to control the reader. Stopping the reader holds the last score,
-player stats, and round history on the overlay. **Start reader** resumes that
-state with the saved roster when the map and HUD roster slots still match.
-Choose **Start new map** to clear gameplay state, including when two maps in
-a row use the same map name. A different map, different players or HUD slot
-order, or replay video also starts with a clean state. A relay port change takes effect at the next
-reader start or map change while the reader is stopped. The panel shows score, Tab visibility, event counts, and recent logs. Enter a
-local path in **Replay video** to test without Windows desktop capture. It
-processes as quickly as the reader can. Clear the path before the show.
+## Post-game stat graphics
 
-Use **Current map** to replace the overlay's live map label and agent-select
-map art. Choose a map and click **Apply map**. The panel sends the change
-immediately, including between matches while the reader is stopped, and keeps it
-for later panel sessions.
-Set this for each map, or choose **Use Spectra map** to clear the override.
-Past and future maps, vetoes, and the series score still come from Spectra.
-The overlay URL needs the usual `reader` parameter.
+The panel can render a PNG after each live map. Rendering uses the
+renderer, artwork and `colors.json` from
+[val-image-generator](https://github.com/ranamerp/val-image-generator).
 
-The operator panel listens on loopback. Keep using the existing LAN overlay URL
-in vMix. The vMix proxy serves the overlay and the relay stream. The panel holds
-its relay port for as long as it is open, so use either the panel or the
-PowerShell launcher below for a given relay port. Stop live capture before
-capturing the desktop from the panel. Screenshot upload remains available
-during a reader session. Reviewed rosters take effect on the next start.
+1. Run `py -3.12 spectra.py setup --postgame` once. This installs Pillow and
+   requests into `.venv` and clones the generator into `vendor/`.
+2. In **Reader settings**, enable **Generate a graphic after each live map**.
+   **Post-game generator checkout** already points at the cloned generator.
+3. If the roster has no tagged player, enter one player's tag (for example,
+   `#0000`) in **Post-game Riot tag**. A full `Name#Tag` picks a specific
+   player for the lookup.
+4. Set **Spectra group code** so the graphic shows both team names.
 
-## Start OCR and the relay
+The API key comes from the generator's `main.py`. To use your own, set
+`HENRIK_API_KEY` before you start the panel.
 
-In PowerShell 7.4+, run the launcher with the installed Tesseract paths. These
-examples use a common installation location. Replace the names if your
-distribution uses a different DLL.
+Roster requirements:
+
+- All ten accounts must match the roster by name, alias or Riot ID.
+- Players can carry an optional `"riotId": "Name#Tag"`.
+- A `"graphicName"` changes the name drawn on the graphic.
+- Each team can have an optional `name` for the graphic. Without one, the
+  generator uses `team_a` for the starting attackers and `team_b` for the
+  starting defenders from `colors.json`.
+
+When the final score arrives, a background job waits up to five minutes for a
+custom match with the same players and score. It uses the roster loaded at
+reader start and the map selected at that point. The job saves one PNG per
+match in `captures/postgame/` and links it under **Diagnostics**. Keep the panel
+open until the job finishes, even after you stop the reader. Replay sessions
+skip automatic generation.
+
+The `/postgame` vMix input stays transparent until a graphic exists. It checks
+for a new image every two seconds. `/postgame/latest.png` serves the image on
+its own.
+
+For a manual render, run `reader/postgame_graphic.py` with either
+`--match-id UUID` or `--match-json PATH`, and point `--roster` at that map's
+roster. Two more options are available:
+
+- `--spectra-group GROUP` uses the group's team names;
+- `--replace` redraws an existing graphic and makes it the one vMix shows.
+
+Windows renders Hangul names with Malgun Gothic when that font is available.
+
+## Fallbacks
+
+### Caddy
+
+The [Caddyfile](../deploy/windows/Caddyfile) serves the same routes as the
+panel's overlay server. It proxies `/events` to the panel's loopback relay:
+
+```powershell
+$env:SPECTRA_LAN_IP = '192.168.1.50' # This PC's LAN IP
+caddy run --config deploy\windows\Caddyfile --adapter caddyfile
+```
+
+Set `SPECTRA_FRONTEND_DIST` or `SPECTRA_RELAY_PORT` if they differ from the
+defaults.
+
+> [!WARNING]
+> Caddy and the panel's overlay server must never share an IP and port. When
+> Caddy serves the LAN, leave the panel's LAN IP blank, or give the panel a
+> different overlay port.
+
+### Headless reader
+
+[start-reader.ps1](../deploy/windows/start-reader.ps1) runs the reader and relay
+without the panel. It needs PowerShell 7.4+:
 
 ```powershell
 .\deploy\windows\start-reader.ps1 `
@@ -91,134 +213,33 @@ distribution uses a different DLL.
   -Tessdata "C:\Program Files\Tesseract-OCR\tessdata"
 ```
 
-The launcher enables round wins, approximate HP, and kill-victim OCR. It pipes
-UTF-8 JSONL into the relay, which listens on `127.0.0.1:8765` and exits when the
-reader closes the pipe. `-Python`, `-Roster`, `-Assets`, and `-SpikeTemplate`
-override the default project paths. Ctrl+C stops the pipeline. If 60 FPS causes
-contention on the observer PC, test a lower `-CaptureFps` and recheck event timing.
-
-On the reader PC, check the raw event connection in a separate terminal:
-
-```powershell
-curl.exe -N http://127.0.0.1:8765/events
-```
-
-You should receive a reset and roster at connection time. Open Tab to see
-scoreboard snapshots. The observer feed also produces kill, spike, and round-win
-events with Tab closed. The Purdue reader also samples the top-HUD clock with
-Tab closed, so the patched overlay can switch from buy to combat independently.
-
-## Serve VAL26 to the vMix PC
-
-The provided [Caddyfile](../deploy/windows/Caddyfile) serves the built Angular
-overlay and proxies `/events` to the loopback relay. Caddy streams SSE responses
-as they arrive. The sample listens on loopback by default.
-
-Before launching, set `SPECTRA_LAN_IP` to the reader PC's production LAN address.
-Make sure TCP 8080 is reachable from the vMix PC under the venue's firewall rules.
-The example uses HTTP on the production LAN. For an existing HTTPS deployment,
-use its trusted certificate and proxy the event stream under the same origin as
-VAL26. Leave the internal relay on loopback.
-
-Configure `assets/config/config.json` in the built frontend directory with
-Spectra's actual `serverEndpoint` and `mapbanEndpoint`. These must be reachable
-from the **vMix** PC because the browser opens those connections. If the group
-and series configuration already comes from Spectra, keep using the usual group
-code and map-ban session. The proxy in this repo serves the overlay and reader
-events. Spectra's services have their own endpoints.
-
-```powershell
-$env:SPECTRA_LAN_IP = '192.168.1.50' # Replace with the reader PC's LAN IP.
-caddy run --config deploy\windows\Caddyfile --adapter caddyfile
-```
-
-Set `SPECTRA_FRONTEND_DIST` if the built browser directory is elsewhere.
-If you chose a different `-RelayPort`, set `SPECTRA_RELAY_PORT` to the same port.
-
-On the vMix PC, first load this URL in a regular browser to check data and
-reachability, then add it under **Add Input → Web Browser**. Replace the example
-IP and group code:
-
-```text
-http://192.168.1.50:8080/overlay?groupCode=YOUR_GROUP&reader=%2Fevents
-```
-
-Set the browser input to the production canvas size, for example 1920×1080, and
-place it over the gameplay input using vMix's overlay controls. The canvas size
-can differ from the game display's capture size.
-
-## Post-game stat graphics
-
-The operator panel can generate a PNG automatically after each live map. It
-uses the local [val-image-generator](https://github.com/ranamerp/val-image-generator)
-checkout's renderer, artwork, and `colors.json`. If needed, install its rendering
-dependencies into an ignored directory from the Spectra OCR root:
-
-```powershell
-.\.venv\Scripts\python.exe -m pip install --target work/postgame-deps Pillow requests
-```
-
-Use the active map's roster. A player whose roster name omits the tag can
-include an optional `"riotId": "Name#Tag"`. One tagged player is sufficient
-for the API lookup. All ten accounts must still match the roster by name,
-alias, or Riot ID. Optionally set each team's `name` in the roster for the
-graphic. Otherwise the generator uses `team_a` for the starting attackers and
-`team_b` for the starting defenders from `colors.json`.
-
-The panel uses the API key from the generator's local `main.py`. You can
-override it with `HENRIK_API_KEY` in the environment that starts the panel.
-
-```powershell
-.\.venv\Scripts\python.exe reader/operator_panel.py
-```
-
-In **Reader settings**, enable **Generate a graphic after each live map** and
-save. If the roster has no tagged player, enter the first player's tag
-(for example, `#0000`) in **Post-game Riot tag**. A full `Name#Tag` selects
-a specific lookup player. Set **Spectra group code** to the group in the
-match overlay URL to pull both team names when the graphic renders.
-Choose
-the map in **Current map** and click **Apply map**, then start the reader.
-The graphic uses the roster loaded at reader start and the selected map when
-the final score arrives. A background job waits up to five minutes for a new
-custom match with matching players and score. It saves one PNG per match ID in
-`captures/postgame/` and shows a download link in **Diagnostics**. The job
-continues if you stop the reader between maps. Keep the operator panel open
-until it finishes. Replay sessions skip automatic generation.
-
-Add `http://READER-PC:8080/postgame` as a **Web Browser** input in vMix, using
-the same host as the match overlay. Set it to 1920×1080. The page stays
-transparent until a graphic is available and checks for a new image every two
-seconds. For the PNG alone, use `http://READER-PC:8080/postgame/latest.png`.
-Both routes are on the existing Caddy server.
-
-For a manual render, set `PYTHONPATH` to the resolved `work/postgame-deps`
-directory and run `reader/postgame_graphic.py` with `--match-id UUID` or
-`--match-json PATH` (a saved HenrikDev v4 response). Use `--roster` to point
-the command to the roster used in that map.
-
-To edit a rendered player name, add `"graphicName": "Preferred spelling"`
-to that player in the roster. The graphic still matches the player's
-original name, aliases, or Riot ID. Windows renders Hangul player names
-using Malgun Gothic when it is available. To redraw an existing graphic,
-add `--replace`. The new PNG also becomes the image served to vMix.
-Use `--spectra-group GROUP` to get the team names in HUD order from the
-configured Spectra match server for a manual render.
+The script binds the same relay port, so close the panel first. Use Caddy to
+serve the overlay to vMix. If 60 FPS causes contention, lower `-CaptureFps` and
+recheck event timing.
 
 ## Rehearsal checks
 
-- From the vMix PC, load the overlay and its `/events` stream. Verify the
-  Spectra team names and series data arrive alongside OCR updates.
-- On a live observer match, verify Tab OCR, then close Tab and check kills,
-  plants, and round wins over several rounds. If program shares that observer
-  feed, opening Tab is visible on program unless production cuts away.
-- Watch the composed program output for timing. Compare each visible kill,
-  plant, and round win with its overlay update and check the less-than-500 ms
-  target under match load.
-- Refresh the browser input and restart the reader between maps with the next
-  roster. Verify what the overlay displays while the feed reconnects.
+- Load the overlay and `/events` from the vMix PC. Check that Spectra team
+  names and series data arrive alongside the OCR updates.
+- In a live observer match, check Tab OCR. Then close Tab and check kills,
+  plants and round wins over several rounds. If program shares the observer
+  feed, opening Tab shows on program unless production cuts away.
+- Watch the program output for timing. Compare each kill, plant and round win
+  with its overlay update, against the under-500 ms target under match load.
+- Between maps, refresh the browser input and start the next map with its
+  roster. Check what the overlay shows while it reconnects.
 
-References: [DXcam display capture](https://github.com/ra1nty/DXcam),
-[PowerShell native-command redirection](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_redirection),
-[Caddy reverse proxy](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy),
+## Troubleshooting
+
+| Symptom | Fix |
+| --- | --- |
+| Port 8766, 8765 or 8080 is already in use | Another panel, the headless script or Caddy is running. Close it, or change the port in **Reader settings** (`spectra.py start --port` changes the panel port). |
+| `npm is not on PATH` during setup | Open a new terminal after installing Node.js. With fnm, run `fnm env --use-on-cd \| Out-String \| Invoke-Expression` first. |
+| Setup reports an older patch | Run `spectra.py setup --update-patch`. Setup saves the old diff next to the checkout before replacing it. |
+| The overlay loads but shows no Spectra data | Check `serverEndpoint` and `mapbanEndpoint` in the built `config.json`, as seen from the vMix PC. |
+| A black frame or the wrong screen | Rerun `--list-displays` and fix the adapter and display indexes. |
+| Two `python.exe` processes per reader | This is expected: the venv launcher starts the real interpreter as a child process. |
+
+References: [DXcam](https://github.com/ra1nty/DXcam),
+[Caddy reverse proxy](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy)
 and [vMix Web Browser input](https://www.vmix.com/help28/WebBrowser.html).

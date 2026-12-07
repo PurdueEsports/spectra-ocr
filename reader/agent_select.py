@@ -12,6 +12,7 @@ import cv2
 import numpy as np
 
 from reader_relay import load_roster
+import project
 
 DEFAULT_LAYOUT = Path(__file__).with_name("templates") / "agent-select-side-columns.json"
 ICON_VARIANTS = {"GumshoeCam", "PineEvolution", "RiftTargeting", "SmonkNotDeadYet"}
@@ -233,7 +234,7 @@ def update_roster(roster, cards, allow_fuzzy):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", type=Path)
-    parser.add_argument("--assets", type=Path, required=True, help="Spectra frontend public/assets directory")
+    parser.add_argument("--assets", type=Path, default=project.ASSETS, help="VAL26 public/assets directory")
     parser.add_argument("--layout", type=Path, default=DEFAULT_LAYOUT, help="Side-card crop layout JSON")
     parser.add_argument("--roster", type=Path, help="Manual roster for resolving the names")
     parser.add_argument("--write-roster", type=Path, help="Save an updated roster to a new file")

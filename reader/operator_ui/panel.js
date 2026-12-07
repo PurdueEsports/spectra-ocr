@@ -3,7 +3,6 @@ const configForm = element("config");
 const messages = element("message");
 let busy = false;
 let running = false;
-let savedPort = 8765;
 let review = null;
 let mapReady = false;
 
@@ -58,7 +57,6 @@ function renderConfig(config) {
     if (field.type === "checkbox") field.checked = value;
     else field.value = value;
   }
-  savedPort = config.relay_port;
 }
 
 async function loadCurrentMap() {
@@ -78,7 +76,7 @@ async function loadCurrentMap() {
 
 function renderStatus(status) {
   running = status.running;
-  const failure = !status.stopped_by_operator && Boolean(status.reader_exit || status.relay_exit);
+  const failure = !status.stopped_by_operator && Boolean(status.reader_exit);
   const badge = element("session-badge");
   badge.dataset.running = running;
   badge.textContent = running ? "Reader running" : failure ? "Reader exited with error" : "Reader stopped";
@@ -89,7 +87,10 @@ function renderStatus(status) {
     element(id).textContent = status.counts[type] ?? 0;
   }
   element("active-roster").textContent = status.roster ?? "—";
-  element("relay").textContent = `127.0.0.1:${savedPort}/events`;
+  const relay = element("relay");
+  relay.textContent = status.relay_error ?? `http://127.0.0.1:${status.relay_port}/events`;
+  relay.classList.toggle("error", Boolean(status.relay_error));
+  renderOverlay(status.overlay, status.clients);
   const graphic = element("postgame-status");
   graphic.textContent = status.postgame?.message ?? "—";
   graphic.classList.toggle("error", Boolean(status.postgame?.error));
@@ -103,6 +104,32 @@ function renderStatus(status) {
   }).join("\n") || "Waiting for events.";
   element("logs").textContent = status.logs.join("\n") || "No logs yet.";
   updateButtons();
+}
+
+function renderOverlay(overlay, clients) {
+  const note = element("overlay-note");
+  note.classList.toggle("error", !overlay.running);
+  note.textContent = !overlay.running
+    ? overlay.error ?? "The overlay server is stopped."
+    : overlay.url.startsWith("http://127.0.0.1")
+      ? "Serving on this PC only. Set this PC's LAN IP in Reader settings so vMix on another PC can load it."
+      : "Add each link as a vMix Browser input.";
+  for (const key of ["match", "postgame"]) {
+    element(`overlay-${key}`).textContent = overlay[key] ?? "—";
+    document.querySelector(`[data-copy="overlay-${key}"]`).hidden = !overlay[key];
+  }
+  element("clients").textContent = clients;
+}
+
+for (const button of document.querySelectorAll("[data-copy]")) {
+  button.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(element(button.dataset.copy).textContent);
+      report("Link copied.");
+    } catch {
+      report("Select the link text and copy it manually.", true);
+    }
+  });
 }
 
 function select(label, options, value) {
@@ -214,12 +241,13 @@ element("review").addEventListener("submit", perform(async () => {
 
 configForm.addEventListener("submit", perform(async () => {
   const config = Object.fromEntries(new FormData(configForm));
-  for (const key of ["adapter", "display", "fps", "relay_port"]) config[key] = Number(config[key]);
+  for (const key of ["adapter", "display", "fps", "relay_port", "overlay_port"]) config[key] = Number(config[key]);
   config.postgame_enabled = configForm.elements.namedItem("postgame_enabled").checked;
   renderConfig(await request("/api/config", config));
   await loadCurrentMap();
   clearReview();
-  report("Settings saved for the next reader start.");
+  await refresh();
+  report("Settings saved. Reader changes apply on the next start.");
 }, "Saving settings…"));
 
 async function refresh() {
