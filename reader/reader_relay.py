@@ -1,4 +1,4 @@
-"""Serve the observer reader's newline-delimited JSON as a local EventSource."""
+"""Serve the observer reader's newline-delimited JSON as an EventSource."""
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -10,12 +10,14 @@ import sys
 import threading
 import time
 
+import project
+
 
 class ExclusiveServer(ThreadingHTTPServer):
     """A threaded HTTP server that fails if another program holds the port.
 
     On Windows, SO_REUSEADDR lets a second socket share a port that is in use,
-    so a clash with Caddy or a second panel would go unnoticed.
+    so a clash with a second panel or another server would go unnoticed.
     """
 
     daemon_threads = True
@@ -61,7 +63,8 @@ class LiveFeed:
             kind = event.get("type")
             if kind == "roster":
                 self.roster = event
-            if kind in ("scoreboard", "approximate_health", "round_won", "hud_score", "round_clock", "current_map"):
+            if kind in ("scoreboard", "approximate_health", "round_won", "hud_score", "round_clock", "current_map",
+                        "spike_carrier", "hud_alive"):
                 self.latest[kind] = self.sequence, event
             elif kind in ("spike_planted", "planted_indicator_cleared"):
                 self.latest["spike"] = self.sequence, event
@@ -192,7 +195,9 @@ def make_handler(feed=None, replay=None, roster=None, speed=1.0, origin="*"):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--host", default=project.BIND_HOST,
+                        help="address to listen on (default: every interface; 127.0.0.1 for this PC only)")
+    parser.add_argument("--port", type=int, default=project.RELAY_PORT)
     parser.add_argument("--origin", default="*", help="Allowed frontend origin")
     parser.add_argument("--roster", type=Path, help="Optional ordered ten-player roster JSON")
     parser.add_argument("--replay", type=Path, help="Replay a JSONL file per connection instead of reading stdin")
@@ -209,7 +214,7 @@ def main():
         parser.error(str(error))
     feed = LiveFeed(roster)
     handler = make_handler(feed, replay, roster, args.speed, args.origin)
-    server = ExclusiveServer(("127.0.0.1", args.port), handler)
+    server = ExclusiveServer((args.host, args.port), handler)
     if replay is None:
         def run_live():
             feed.read_stdin()
@@ -218,7 +223,8 @@ def main():
 
         threading.Thread(target=run_live, daemon=True).start()
     try:
-        print(f"Observer relay listening at http://127.0.0.1:{args.port}/events", file=sys.stderr)
+        print(f"Observer relay listening at http://{project.url_host(args.host)}:{args.port}/events",
+              file=sys.stderr)
         server.serve_forever()
     except KeyboardInterrupt:
         pass

@@ -3,15 +3,18 @@
 Every path here is relative to the repository root unless a setting or
 command-line flag overrides it.
 """
+import contextlib
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
+import socket
 
 
 REPO = Path(__file__).resolve().parent.parent
-TEMPLATES = REPO / "reader/templates"
+READER = REPO / "reader"
+TEMPLATES = READER / "templates"
 # Third-party checkouts that `spectra.py setup` clones. Ignored by Git.
 VENDOR = REPO / "vendor"
 
@@ -29,7 +32,7 @@ SPIKE_TEMPLATE = TEMPLATES / "spike.png"
 ROSTER = REPO / "roster.local.json"
 OPERATOR_WORKSPACE = REPO / "captures/operator"
 POSTGAME_OUTPUT = REPO / "captures/postgame"
-POSTGAME_PAGE = REPO / "deploy/windows/postgame.html"
+POSTGAME_PAGE = READER / "postgame.html"
 # Post-game renderer, artwork and colors.json (`spectra.py setup --postgame`).
 POSTGAME_REPOSITORY = "https://github.com/ranamerp/val-image-generator.git"
 POSTGAME_GENERATOR = VENDOR / "val-image-generator"
@@ -37,6 +40,9 @@ POSTGAME_GENERATOR = VENDOR / "val-image-generator"
 RELAY_PORT = 8765
 PANEL_PORT = 8766
 OVERLAY_PORT = 8080
+# Every web server listens on all IPv4 interfaces unless told otherwise, so
+# vMix and other PCs on the network can reach it.
+BIND_HOST = "0.0.0.0"
 
 # Default UB Mannheim install. Its installer doesn't add Tesseract to PATH.
 WINDOWS_TESSERACT = Path(r"C:\Program Files\Tesseract-OCR")
@@ -56,6 +62,19 @@ def tesseract_executable(name="tesseract", library=None):
         if beside.is_file():
             return str(beside)
     return name
+
+
+def lan_address():
+    """Best guess at this PC's LAN IPv4 address, for printing reachable URLs."""
+    with contextlib.suppress(OSError), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.connect(("192.0.2.1", 9))  # Picks the outgoing interface; sends nothing.
+        return probe.getsockname()[0]
+    return "127.0.0.1"
+
+
+def url_host(host):
+    """The address to put in a URL for a server bound to ``host``."""
+    return lan_address() if host in ("", "0.0.0.0") else host
 
 
 def patch_digest():

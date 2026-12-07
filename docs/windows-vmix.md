@@ -34,6 +34,11 @@ gameplay input it already has.
    edited config when it rebuilds.
 4. Allow inbound TCP 8080 in Windows Firewall, on the production network only.
    Anyone who can reach the port can view the overlay and its event stream.
+   The panel (8766) and relay (8765) also listen on every interface. Open them
+   only if another PC needs them. Anyone who can reach 8766 can run the reader
+   and change general settings, but paths, ports and the LAN IP can only be
+   changed on this PC. Windows may ask to allow Python through the firewall
+   the first time the panel starts.
 5. Find the capture display:
 
    ```powershell
@@ -61,10 +66,13 @@ Double-click **Start Spectra OCR.cmd**, or run:
 ```
 
 The panel opens at http://127.0.0.1:8766/ and keeps running until you close the
-console window. While it's open, it also runs two servers:
+console window. Other PCs can open it at this PC's LAN address, which the
+console prints. While it's open, it also runs two servers:
 
-- the relay, on `127.0.0.1:8765`;
+- the relay, on port 8765;
 - the vMix overlay server, on port 8080.
+
+All three listen on every network interface.
 
 The relay keeps running between maps, so the overlay stays connected.
 
@@ -72,8 +80,9 @@ In **Reader settings**:
 
 1. Check the Tesseract paths, the adapter and display indexes, and the capture
    FPS.
-2. Under **Overlay server for vMix**, enter this PC's production LAN IP. Leave it
-   blank to serve this PC only.
+2. Under **Overlay server for vMix**, you can enter this PC's production LAN IP
+   to serve only that network. Leave it blank to serve every interface, or
+   enter `127.0.0.1` to serve this PC only.
 3. Optionally, enter the **Spectra group code** so the vMix links include it.
 4. Click **Save settings**, then **Check setup**.
 
@@ -106,8 +115,15 @@ The panel also shows how many browsers are connected.
    - list each team's five players in portrait order;
    - mark exactly one team as starting on attack;
    - use unique numeric IDs and Spectra's agent asset keys;
-   - add known OCR misreads as aliases, because Tab rows need an exact
-     normalized name or alias match.
+   - add known OCR misreads as aliases. Tab rows match by name or alias first;
+     a row whose name can't be read (a Korean name, for example) falls back
+     to its portrait agent or elimination, so agents must be correct.
+
+   If agent select was missed, set **Screen** to **In game**. Hold Tab in the
+   game and capture with the reader stopped, or load a screenshot while it
+   runs. The review lists the ten HUD slots with the agents from the top bar
+   and the names from the Tab board. Check the names, the team on the left and
+   the left team's starting side, then save.
 2. **Current map.** Choose the map and click **Apply map**. The overlay updates
    immediately, even while the reader is stopped, and the choice is saved for
    later sessions. **Use Spectra map** clears the override. Spectra still
@@ -120,7 +136,9 @@ The panel also shows how many browsers are connected.
    different map, roster, slot order or replay video always starts clean.
 
 Stop the reader before capturing the desktop from the panel. Screenshot upload
-works at any time. A saved roster takes effect at the next start.
+works at any time. A roster saved from agent select takes effect at the next
+start. An in-game roster reaches the overlay immediately, and the reader keeps
+the current map's score and history.
 
 The panel shows the score, Tab visibility, event counts and **Reader logs**. If
 **Replay video** has a path in it, the panel processes that file as fast as it
@@ -183,42 +201,6 @@ roster. Two more options are available:
 
 Windows renders Hangul names with Malgun Gothic when that font is available.
 
-## Fallbacks
-
-### Caddy
-
-The [Caddyfile](../deploy/windows/Caddyfile) serves the same routes as the
-panel's overlay server. It proxies `/events` to the panel's loopback relay:
-
-```powershell
-$env:SPECTRA_LAN_IP = '192.168.1.50' # This PC's LAN IP
-caddy run --config deploy\windows\Caddyfile --adapter caddyfile
-```
-
-Set `SPECTRA_FRONTEND_DIST` or `SPECTRA_RELAY_PORT` if they differ from the
-defaults.
-
-> [!WARNING]
-> Caddy and the panel's overlay server must never share an IP and port. When
-> Caddy serves the LAN, leave the panel's LAN IP blank, or give the panel a
-> different overlay port.
-
-### Headless reader
-
-[start-reader.ps1](../deploy/windows/start-reader.ps1) runs the reader and relay
-without the panel. It needs PowerShell 7.4+:
-
-```powershell
-.\deploy\windows\start-reader.ps1 `
-  -Adapter 0 -Display 0 -CaptureFps 60 `
-  -TesseractLibrary "C:\Program Files\Tesseract-OCR\libtesseract-5.dll" `
-  -Tessdata "C:\Program Files\Tesseract-OCR\tessdata"
-```
-
-The script binds the same relay port, so close the panel first. Use Caddy to
-serve the overlay to vMix. If 60 FPS causes contention, lower `-CaptureFps` and
-recheck event timing.
-
 ## Rehearsal checks
 
 - Load the overlay and `/events` from the vMix PC. Check that Spectra team
@@ -235,13 +217,13 @@ recheck event timing.
 
 | Symptom | Fix |
 | --- | --- |
-| Port 8766, 8765 or 8080 is already in use | Another panel, the headless script or Caddy is running. Close it, or change the port in **Reader settings** (`spectra.py start --port` changes the panel port). |
+| Port 8766, 8765 or 8080 is already in use | Another panel or web server is running. Close it, or change the port in **Reader settings** (`spectra.py start --port` changes the panel port). |
 | `npm is not on PATH` during setup | Open a new terminal after installing Node.js. With fnm, run `fnm env --use-on-cd \| Out-String \| Invoke-Expression` first. |
 | Setup reports an older patch | Run `spectra.py setup --update-patch`. Setup saves the old diff next to the checkout before replacing it. |
 | The overlay loads but shows no Spectra data | Check `serverEndpoint` and `mapbanEndpoint` in the built `config.json`, as seen from the vMix PC. |
 | A black frame or the wrong screen | Rerun `--list-displays` and fix the adapter and display indexes. |
 | Two `python.exe` processes per reader | This is expected: the venv launcher starts the real interpreter as a child process. |
+| Lowering capture FPS | If 60 FPS causes contention, lower **Capture FPS** in **Reader settings** and recheck event timing. |
 
-References: [DXcam](https://github.com/ra1nty/DXcam),
-[Caddy reverse proxy](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy)
+References: [DXcam](https://github.com/ra1nty/DXcam)
 and [vMix Web Browser input](https://www.vmix.com/help28/WebBrowser.html).

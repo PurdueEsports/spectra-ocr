@@ -2,22 +2,29 @@
 // Local preview. Run with Node and the installed dependencies of the patched VAL26 checkout.
 // Set SPECTRA_RELAY_PORT to stream the live reader relay at /events instead of the
 // scripted sequence. Every URL the browser receives is same-origin, so the demo
-// also works from another device when SPECTRA_LAN_IP binds it to a LAN address,
-// or behind a loopback HTTPS tunnel such as ngrok. The relay stays on loopback.
+// works from another device: it listens on every interface unless SPECTRA_LAN_IP
+// names one address (127.0.0.1 for this PC only). It also works behind an HTTPS
+// tunnel such as ngrok. The demo reaches the relay over loopback.
 const { createServer, request: relayRequest } = require("node:http");
 const { existsSync, readFileSync } = require("node:fs");
 const { isIP } = require("node:net");
+const { networkInterfaces } = require("node:os");
 const path = require("node:path");
 
 const frontend = path.resolve(process.argv[2] || path.join(__dirname, "../vendor/Spectra-Frontend-VAL26"));
 const port = Number(process.argv[3] || 48765);
-const host = process.env.SPECTRA_LAN_IP || "127.0.0.1";
+const host = process.env.SPECTRA_LAN_IP || "0.0.0.0";
 if (!isIP(host)) {
   throw new Error("SPECTRA_LAN_IP must be an IP address on this PC, such as its Ethernet address.");
 }
 const relayPort = process.env.SPECTRA_RELAY_PORT ? Number(process.env.SPECTRA_RELAY_PORT) : null;
 if (relayPort !== null && !(Number.isInteger(relayPort) && relayPort >= 1 && relayPort <= 65535)) {
   throw new Error("SPECTRA_RELAY_PORT must be a TCP port between 1 and 65535.");
+}
+// The address to print for a server on every interface: the first LAN IPv4 address.
+function lanAddress() {
+  const addresses = Object.values(networkInterfaces()).flat();
+  return addresses.find(entry => entry.family === "IPv4" && !entry.internal)?.address ?? "127.0.0.1";
 }
 const browser = path.join(frontend, "dist/spectra-frontend/browser");
 if (!existsSync(path.join(browser, "index.html"))) {
@@ -30,7 +37,8 @@ const app = express();
 app.set("trust proxy", "loopback");
 const server = createServer(app);
 const io = new Server(server);
-const origin = `http://${host.includes(":") ? `[${host}]` : host}:${port}`;
+const shownHost = host === "0.0.0.0" ? lanAddress() : host;
+const origin = `http://${shownHost.includes(":") ? `[${shownHost}]` : shownHost}:${port}`;
 const overlay = `/overlay?groupCode=DEMO&reader=${encodeURIComponent("/events")}`;
 const fixture = JSON.parse(readFileSync(path.join(__dirname, "fixtures", "scoreboard.json"), "utf8"));
 const hudOrder = [[4, 5, 3, 2, 1], [7, 9, 6, 10, 8]];
@@ -139,10 +147,12 @@ const sequence = [
   [0.1, { type: "round_clock", seconds: 18 }],
   [0.2, { type: "hud_score", score: [2, 5] }],
   [0.3, { type: "approximate_health", left: [1, 1, 1, 1, 1], right: [1, 1, 1, 1, 1] }],
+  [0.4, { type: "spike_carrier", display_side: "right", slot: 2, similarity: 0.7 }],
   [7, { type: "round_clock", seconds: 99 }],
   [8, { type: "approximate_health", left: [1, 0.8, 0.9, 1, 0.4], right: [1, 0.7, 1, 0.6, 0.2] }],
   [10, { type: "kill_feed_candidate", victim: "Keel", weapon: { value: "Vandal" } }],
   [12, { type: "spike_planted" }],
+  [12.6, { type: "spike_carrier", display_side: null, slot: null }],
   [13, { type: "approximate_health", left: [0.6, 0.8, 0.9, 0.4, null], right: [0.9, 0.3, 1, 0.2, 0.2] }],
   [17, { type: "round_won", score: [2, 6], completed_round: 8, winner_display_side: "right" }],
   [21, { type: "hud_score", score: [2, 6] }],

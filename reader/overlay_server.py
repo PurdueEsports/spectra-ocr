@@ -1,7 +1,7 @@
 """Serve the built VAL26 overlay, reader events and post-game graphic to vMix.
 
-This replaces the Caddy proxy for the usual single-PC setup. It answers on one
-address and port: the built Angular app with a fallback to ``index.html``,
+It answers on one address and port: the built Angular app with a fallback to
+``index.html`` for client-side routes,
 ``/events`` from the in-process relay feed, and the post-game page and image.
 """
 from email.utils import formatdate
@@ -13,6 +13,7 @@ import re
 from threading import Thread
 from urllib.parse import unquote, urlsplit
 
+import project
 from reader_relay import ExclusiveServer, send_stream_headers, stream_live
 
 
@@ -51,10 +52,10 @@ def content_type(path):
 
 
 def bind_address(value):
-    """Return the IPv4 address to bind: blank means loopback only."""
+    """Return the IPv4 address to bind: blank means every interface."""
     value = (value or "").strip()
     if not value:
-        return "127.0.0.1"
+        return project.BIND_HOST
     return str(ipaddress.IPv4Address(value))
 
 
@@ -65,7 +66,7 @@ def make_handler(feed, frontend_dist, postgame_page, postgame_dir):
         protocol_version = "HTTP/1.1"
 
         def resolve(self, path):
-            """Map a request path to a file, as Caddy's try_files {path} /index.html did."""
+            """Map a request path to a file, or to ``index.html`` for an app route."""
             if path == "/events":
                 return "events"
             if path in ("/postgame", "/postgame/"):
@@ -195,7 +196,7 @@ class OverlayServer:
         except OSError as error:
             self.server = None
             self.error = (f"Could not listen on {settings[0]}:{port}: {error.strerror or error}. "
-                          "Check the LAN IP and that Caddy or another program isn't using the port.")
+                          "Check the LAN IP and that another program isn't using the port.")
             return
         self.error = None
         Thread(target=self.server.serve_forever, daemon=True).start()
@@ -210,4 +211,4 @@ class OverlayServer:
         if self.server is None:
             return {"running": False, "error": self.error, "url": None}
         host, port = self.server.server_address[:2]
-        return {"running": True, "error": None, "url": f"http://{host}:{port}"}
+        return {"running": True, "error": None, "url": f"http://{project.url_host(host)}:{port}"}

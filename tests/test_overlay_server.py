@@ -7,14 +7,15 @@ from urllib.parse import quote
 from tests.support import EventStream, free_port
 
 from overlay_server import OverlayServer, bind_address
+import project
 from reader_relay import LiveFeed
 
 
 class BindAddressTests(unittest.TestCase):
-    def test_blank_means_loopback(self):
-        self.assertEqual(bind_address(""), "127.0.0.1")
-        self.assertEqual(bind_address("  "), "127.0.0.1")
-        self.assertEqual(bind_address(None), "127.0.0.1")
+    def test_blank_means_every_interface(self):
+        self.assertEqual(bind_address(""), "0.0.0.0")
+        self.assertEqual(bind_address("  "), "0.0.0.0")
+        self.assertEqual(bind_address(None), "0.0.0.0")
 
     def test_accepts_ipv4_only(self):
         self.assertEqual(bind_address(" 192.168.1.50 "), "192.168.1.50")
@@ -52,10 +53,13 @@ class OverlayServerTests(unittest.TestCase):
         connection.close()
         return response, body
 
-    def test_status_reports_the_loopback_url(self):
+    def test_status_reports_a_reachable_url(self):
         status = self.server.status()
         self.assertTrue(status["running"])
-        self.assertEqual(status["url"], f"http://127.0.0.1:{self.port}")
+        self.assertEqual(self.server.server.server_address[0], "0.0.0.0")
+        self.assertEqual(status["url"], f"http://{project.lan_address()}:{self.port}")
+        self.server.apply("127.0.0.1", 0, self.dist)
+        self.assertEqual(self.server.status()["url"], f"http://127.0.0.1:{self.server.server.server_port}")
 
     def test_routes_fall_back_to_the_angular_app(self):
         for path in ("/", "/overlay?groupCode=ABC&reader=%2Fevents", "/mapban/xyz", "/missing.js"):
