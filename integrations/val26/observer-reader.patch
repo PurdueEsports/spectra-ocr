@@ -112,7 +112,7 @@ index 47477be..322df9d 100644
 @@ -115,7 +115,7 @@
                @for (team of dataModel.teams(); track teamIndex; let teamIndex = $index) {
                  @let record = team.roundRecord![recordIndex];
-
+ 
 -                @if (record.type === "upcoming" || record.type === "lost") {
 +                @if (record.type === "upcoming" || record.type === "lost" || record.type === "unknown") {
                    <!-- Upcoming/Lost round square -->
@@ -132,7 +132,7 @@ index e3c35e5..c77dc40 100644
    abilities: {
 @@ -68,7 +69,7 @@ export interface IPlayerData {
  }
-
+ 
  export interface IRoundReason {
 -  type: "lost" | "kills" | "defused" | "detonated" | "timeout" | "upcoming";
 +  type: "lost" | "kills" | "defused" | "detonated" | "timeout" | "upcoming" | "unknown";
@@ -241,10 +241,10 @@ index a02836e..1c37c48 100644
    private jsonToMap(json: string): Map<string, string> {
 diff --git a/src/app/services/observer-reader.ts b/src/app/services/observer-reader.ts
 new file mode 100644
-index 0000000..a17c7ab
+index 0000000..7dbe3b3
 --- /dev/null
 +++ b/src/app/services/observer-reader.ts
-@@ -0,0 +1,652 @@
+@@ -0,0 +1,842 @@
 +import type { IMatchData, IPlayerData, IRoundReason } from "./Types";
 +
 +type Side = "attack" | "defense";
@@ -294,7 +294,9 @@ index 0000000..a17c7ab
 +      winner_display_side: "left" | "right";
 +    }
 +  | { type: "spike_planted" | "planted_indicator_cleared" }
++  | { type: "spike_carrier"; display_side: "left" | "right" | null; slot: number | null }
 +  | { type: "kill_feed_candidate"; victim?: string }
++  | { type: "hud_alive"; left: (boolean | null)[]; right: (boolean | null)[] }
 +);
 +
 +const canonical = (value: string) => value.normalize("NFKC").trim().toLowerCase();
@@ -326,12 +328,34 @@ index 0000000..a17c7ab
 +  // Guild tags and trailing marks surround the name; long names allow two misreads.
 +  return text.includes(label) || (label.length >= 6 && editDistance(label, text) <= 2);
 +}
++type Identified = { player: RosterPlayer; index: number; byName: boolean };
++
++/**
++ * The one open player whose agent the row portrait matches. The reader ranks
++ * every agent; among this team's open players, the best must be confident and
++ * clear of the next, as in the reader's own threshold.
++ */
++function agentMatch(cell: unknown, open: RosterPlayer[]) {
++  if (typeof cell !== "object" || !cell) return undefined;
++  const candidates = (cell as { candidates?: { agent: string; similarity: number }[] }).candidates;
++  if (!Array.isArray(candidates)) return undefined;
++  const ranked = candidates.filter((c) =>
++    open.some((p) => p.agent === c.agent && p.agent !== "Unknown"),
++  );
++  const [best, next] = ranked;
++  if (!best || best.similarity < 0.64 || (next && best.similarity - next.similarity < 0.075)) return undefined;
++  const players = open.filter((p) => p.agent === best.agent);
++  return players.length === 1 ? players[0] : undefined;
++}
 +const field = (row: Row, key: string) => {
 +  const cell = row[key];
 +  return typeof cell === "object" && cell && cell.value !== null ? cell.value : undefined;
 +};
 +const numeric = (value: unknown): number | undefined =>
 +  typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
++// Shield names with an icon under assets/shields. Anything else would request
++// a missing image, such as "assets/shields/.webp".
++const ARMOR = new Set(["Heavy", "Light", "Regen", "None"]);
 +
 +function newPlayer(entry: RosterPlayer): IPlayerData {
 +  return {
@@ -342,7 +366,7 @@ index 0000000..a17c7ab
 +    isAlive: true,
 +    locked: true,
 +    isObserved: false,
-+    armorName: "",
++    armorName: "None",
 +    money: 0,
 +    moneySpent: 0,
 +    highestWeapon: "Unknown",
@@ -390,6 +414,11 @@ index 0000000..a17c7ab
 +  private statRounds = new Map<string, number>();
 +  // A lower K/D/A value repeated across snapshots replaces a stuck misread.
 +  private lowerStats = new Map<string, { value: number; count: number }>();
++  // Roster ID of the player carrying the spike; null when nobody is.
++  private carrier?: { team: number; id: number } | null;
++  // Whether the top bar has reported the carrier. Tab rows are only a
++  // fallback, because the top bar is visible all round.
++  private carrierFromHud = false;
 +
 +  reset() {
 +    this.roster = undefined;
@@ -413,6 +442,8 @@ index 0000000..a17c7ab
 +    this.buyCredits.clear();
 +    this.statRounds.clear();
 +    this.lowerStats.clear();
++    this.carrier = undefined;
++    this.carrierFromHud = false;
 +  }
 +
 +  /** Whether an OCR'd cumulative K/D/A value should replace the stored one. */
@@ -551,8 +582,9 @@ index 0000000..a17c7ab
 +          boardLeft !== undefined && boardRight !== undefined
 +            ? boardLeft + boardRight
 +            : (this.completedRound ?? 0);
-+        for (const row of data.players) {
-+          const found = this.find(field(row, "name"), base);
++        const identified = this.identifyRows(data.players, base);
++        for (const [position, row] of data.players.entries()) {
++          const found = identified[position];
 +          if (!found) continue;
 +          const previous = this.rows.get(found.player.id);
 +          const updated = { ...previous, side: row.side } as Row;
@@ -567,7 +599,8 @@ index 0000000..a17c7ab
 +            "armor_icon",
 +          ]) {
 +            const value = field(row, key);
-+            if (value === undefined) continue;
++            // A row identified another way keeps its unreadable name out.
++            if (value === undefined || (key === "name" && !found.byName)) continue;
 +            if (
 +              (key === "kills" || key === "deaths" || key === "assists") &&
 +              !this.acceptStat(
@@ -587,7 +620,8 @@ index 0000000..a17c7ab
 +            updated[key] = row[key];
 +          }
 +          this.rows.set(found.player.id, updated);
-+          evidence.add(row.side === "attack" ? found.index : 1 - found.index);
++          // Rows placed by side can't confirm the side.
++          if (found.byName) evidence.add(row.side === "attack" ? found.index : 1 - found.index);
 +        }
 +        // Sides this snapshot's rows report. History rows are labelled from the
 +        // same board, so they must be mapped with these sides, not stale ones.
@@ -607,14 +641,27 @@ index 0000000..a17c7ab
 +          this.score = snapshotAttack === 0 ? [attacker, defender] : [defender, attacker];
 +        }
 +        this.acceptHistory(data.round_history_candidates, base, snapshotAttack);
++        if (!this.carrierFromHud) {
++          // Without top-bar reports, the carrier's Tab row has the spike icon.
++          const flags = data.players.map((row) => {
++            const cell = row["spike"];
++            return typeof cell === "object" && cell ? cell.value : null;
++          });
++          const carriers = identified.filter((found, position) => found && flags[position] === true);
++          if (carriers.length === 1 && flags.filter((flag) => flag === true).length === 1) {
++            this.carrier = { team: carriers[0]!.index, id: carriers[0]!.player.id };
++          } else if (flags.length === 10 && flags.every((flag) => flag === false)) {
++            this.carrier = null;
++          }
++        }
 +        const clock = data.hud["clock"]?.value;
 +        const parts = typeof clock === "string" ? /^(\d+):([0-5]\d)$/.exec(clock) : null;
 +        if (parts && !this.spike && this.lastHudClockTime === undefined) {
 +          this.updatePhaseFromClock(Number(parts[1]) * 60 + Number(parts[2]), false);
 +        }
 +        if (this.phase === "shopping") {
-+          for (const row of data.players) {
-+            const found = this.find(field(row, "name"), base);
++          for (const [position, row] of data.players.entries()) {
++            const found = identified[position];
 +            const credits = numeric(field(row, "credits"));
 +            if (
 +              found &&
@@ -649,10 +696,31 @@ index 0000000..a17c7ab
 +        this.spike = true;
 +        this.plantedThisRound = true;
 +        this.phase = "combat";
++        if (!this.carrierFromHud) this.carrier = null;
 +        return true;
 +      case "planted_indicator_cleared":
 +        this.spike = false;
 +        return true;
++      case "spike_carrier": {
++        if (typeof event.time === "number" && event.time < (this.lastRoundWinTime ?? -Infinity)) return false;
++        let carrier: { team: number; id: number } | null = null;
++        if (event.display_side !== null || event.slot !== null) {
++          // The top bar keeps roster (HUD) order, so a slot names one player.
++          const team = event.display_side === "left" ? 0 : event.display_side === "right" ? 1 : undefined;
++          const slot = event.slot;
++          const player =
++            team !== undefined && typeof slot === "number" && Number.isInteger(slot) && slot >= 1 && slot <= 5
++              ? this.roster?.teams[team]?.players[slot - 1]
++              : undefined;
++          if (team === undefined || !player) return false;
++          carrier = { team, id: player.id };
++        }
++        // The reader reports each change, so its latest state stays current
++        // across rounds; Tab rows no longer override it.
++        this.carrierFromHud = true;
++        this.carrier = carrier;
++        return true;
++      }
 +      case "hud_score": {
 +        const score = event.score;
 +        if (
@@ -674,6 +742,7 @@ index 0000000..a17c7ab
 +          this.phase = this.spike ? "combat" : undefined;
 +          this.lastClock = undefined;
 +          this.winner = undefined;
++          if (!this.carrierFromHud) this.carrier = undefined;
 +          if (typeof event.time === "number") this.lastRoundWinTime = event.time;
 +        }
 +        this.score = score;
@@ -692,6 +761,7 @@ index 0000000..a17c7ab
 +        this.active = true;
 +        this.score = event.score;
 +        this.completedRound = event.completed_round;
++        if (!this.carrierFromHud) this.carrier = undefined;
 +        this.winner = event.winner_display_side === "left" ? 0 : 1;
 +        this.appendRound(event.completed_round, this.winner, base);
 +        if (this.lastHudClockTime === undefined || this.plantedThisRound) this.lastClock = 0;
@@ -700,6 +770,24 @@ index 0000000..a17c7ab
 +        this.spike = false;
 +        this.alive.clear();
 +        return true;
++      case "hud_alive": {
++        if (typeof event.time === "number" && event.time < (this.lastRoundWinTime ?? -Infinity)) return false;
++        if (!this.roster || event.left?.length !== 5 || event.right?.length !== 5) return false;
++        // Top-bar portraits keep roster (HUD) order. A dead portrait is flat
++        // and team-tinted, so it confirms a death the kill feed couldn't name,
++        // and a detailed one confirms a living (or revived) player. Unknown
++        // slots keep their state.
++        let changed = false;
++        [event.left, event.right].forEach((states, team) =>
++          states.forEach((state, slot) => {
++            const player = this.roster?.teams[team]?.players[slot];
++            if (typeof state !== "boolean" || !player) return;
++            changed ||= this.alive.get(player.id) !== state;
++            this.alive.set(player.id, state);
++          }),
++        );
++        return changed;
++      }
 +      case "kill_feed_candidate": {
 +        const victim = this.findVictim(event.victim, base);
 +        if (!victim) return false;
@@ -795,36 +883,128 @@ index 0000000..a17c7ab
 +    if (wins[0] <= score[0] && wins[1] <= score[1]) this.history = history;
 +  }
 +
-+  merge(base: IMatchData): IMatchData {
-+    if (!this.active && !this.roster) return base;
++  /** The current round, counting a round in progress. */
++  private currentRound(base: IMatchData) {
++    const completed = this.score ? this.score[0] + this.score[1] : undefined;
++    return completed === undefined ? base.roundNumber : completed + (this.phase === "end" ? 0 : 1);
++  }
++
++  /**
++   * The attacking team's index, or -1 when unknown. The roster's starting side
++   * and the round number fix the current sides. Tab evidence lags at halftime
++   * until someone opens the board, and a misread board can report the wrong
++   * side, so it is only a fallback.
++   */
++  private attackTeam(base: IMatchData) {
 +    const initialAttack = this.roster?.teams.findIndex((t) => t.startsAttacking);
 +    const standardHalf = base.switchRound === 5 ? 4 : 12;
-+    const completed = this.score ? this.score[0] + this.score[1] : undefined;
-+    const currentRound =
-+      completed === undefined ? base.roundNumber : completed + (this.phase === "end" ? 0 : 1);
-+    // The roster's starting side and the round number fix the current sides.
-+    // Tab evidence lags at halftime until someone opens the board, and a
-+    // misread board can report the wrong side, so it is only a fallback.
-+    const attackIndex =
-+      initialAttack !== undefined && initialAttack >= 0 && currentRound >= 1
-+        ? attackingTeamIn(currentRound, initialAttack, standardHalf)
-+        : (this.attackIndex ??
++    const currentRound = this.currentRound(base);
++    return initialAttack !== undefined && initialAttack >= 0 && currentRound >= 1
++      ? attackingTeamIn(currentRound, initialAttack, standardHalf)
++      : (this.attackIndex ??
 +          base.teams.findIndex((team, i) => team.isAttacking && !base.teams[1 - i]?.isAttacking));
++  }
++
++  /**
++   * The roster player on each board row. An exact name or alias match comes
++   * first. Tab keeps each team in one half of the board, so a row whose name
++   * OCR can't read, such as one in another script, is placed within its half's
++   * team: by its portrait's agent, or as that team's one unmatched player.
++   * Its stats still reach the overlay.
++   */
++  private identifyRows(rows: Row[], base: IMatchData) {
++    const teams = this.identities(base);
++    const found: (Identified | undefined)[] = rows.map((row) => {
++      const match = this.find(field(row, "name"), base);
++      return match && { ...match, byName: true };
++    });
++    const halves = [0, 1].map((half) =>
++      rows.map((_, position) => position).filter((position) => (position < 5) === (half === 0)),
++    );
++    // The team most of a half's names belong to.
++    const votes = halves.map((half) => {
++      const counts = [0, 0];
++      for (const position of half) {
++        const match = found[position];
++        if (match) counts[match.index]++;
++      }
++      return counts[0] > counts[1] ? 0 : counts[1] > counts[0] ? 1 : undefined;
++    });
++    // Both halves naming one team means a misread, so place nothing.
++    if (votes[0] !== undefined && votes[0] === votes[1]) return found;
++    const attack = this.attackTeam(base);
++    halves.forEach((half, h) => {
++      const other = votes[1 - h];
++      const side = half.length ? rows[half[0]].side : undefined;
++      const team =
++        votes[h] ??
++        (other !== undefined
++          ? 1 - other
++          : attack >= 0 && side
++            ? side === "attack"
++              ? attack
++              : 1 - attack
++            : undefined);
++      const players = team === undefined ? undefined : teams[team];
++      if (team === undefined || !players) return;
++      for (const position of half) {
++        const match = found[position];
++        // A name from the other team here is a misread.
++        if (match && match.index !== team) found[position] = undefined;
++      }
++      const open = () =>
++        players.filter((p) => !found.some((match) => match?.player.id === p.id));
++      for (const position of half) {
++        if (found[position]) continue;
++        const player = agentMatch(rows[position]["agent"], open());
++        if (player) found[position] = { player, index: team, byName: false };
++      }
++      const unmatched = half.filter((position) => !found[position]);
++      const remaining = open();
++      if (unmatched.length === 1 && remaining.length === 1) {
++        found[unmatched[0]] = { player: remaining[0], index: team, byName: false };
++      }
++    });
++    return found;
++  }
++
++  merge(base: IMatchData): IMatchData {
++    if (!this.active && !this.roster) return base;
++    const standardHalf = base.switchRound === 5 ? 4 : 12;
++    const completed = this.score ? this.score[0] + this.score[1] : undefined;
++    const currentRound = this.currentRound(base);
++    const attackIndex = this.attackTeam(base);
 +    const identities = this.identities(base);
++    // The round graph expects a slot for every round it draws: twelve, then
++    // 24 after round 12, then overtime in pairs. Unplayed rounds stay empty,
++    // and the current round's slot carries the highlight.
++    const firstOt = base.firstOtRound || 25;
++    const slots = Math.max(
++      completed ?? 0,
++      currentRound > 12 ? 24 : 12,
++      currentRound >= firstOt ? firstOt - 1 + Math.ceil((currentRound - firstOt + 1) / 2) * 2 : 0,
++    );
 +    const teams = base.teams.map((team, index) => ({
 +      ...team,
 +      isAttacking: attackIndex >= 0 ? index === attackIndex : team.isAttacking,
 +      roundsWon: this.score?.[index] ?? team.roundsWon,
 +      // Match the in-game board, which colours every past round by the team's
 +      // current side, so the whole graph flips at halftime.
-+      roundRecord: this.history.size && completed !== undefined
-+        ? Array.from({ length: completed }, (_, slot): IRoundReason => {
++      roundRecord: completed !== undefined
++        ? Array.from({ length: slots }, (_, slot): IRoundReason => {
 +            const round = slot + 1;
 +            const outcome = this.history.get(round);
 +            return {
 +              round,
 +              wasAttack: index === attackIndex,
-+              type: outcome ? (outcome.winner === index ? outcome.reason : "lost") : "unknown",
++              type:
++                round > completed
++                  ? "upcoming"
++                  : outcome
++                    ? outcome.winner === index
++                      ? outcome.reason
++                      : "lost"
++                    : "unknown",
 +            };
 +          })
 +        : team.roundRecord,
@@ -840,9 +1020,19 @@ index 0000000..a17c7ab
 +        const armor = row && field(row, "armor_icon");
 +        const money = numeric(row && field(row, "credits")) ?? source.money;
 +        const baseline = this.buyCredits.get(entry.id);
++        const isAlive = this.alive.get(entry.id) ?? source.isAlive;
 +        return {
 +          ...source,
-+          isAlive: this.alive.get(entry.id) ?? source.isAlive,
++          isAlive,
++          // Only a living attacker can carry, and nobody does after a plant.
++          hasSpike:
++            this.carrier === undefined
++              ? source.hasSpike
++              : this.carrier !== null &&
++                this.carrier.id === entry.id &&
++                (attackIndex < 0 || attackIndex === this.carrier.team) &&
++                isAlive &&
++                !this.spike,
 +          isObserved: this.observed
 +            ? this.find(this.observed, base)?.player.id === entry.id
 +            : source.isObserved,
@@ -856,7 +1046,7 @@ index 0000000..a17c7ab
 +          money,
 +          moneySpent: baseline === undefined ? source.moneySpent : Math.max(0, baseline - money),
 +          highestWeapon: typeof weapon === "string" ? weapon : source.highestWeapon,
-+          armorName: typeof armor === "string" ? armor : source.armorName,
++          armorName: typeof armor === "string" && ARMOR.has(armor) ? armor : source.armorName || "None",
 +          currUltPoints: points ? Number(points[1]) : source.currUltPoints,
 +          maxUltPoints: points ? Number(points[2]) : source.maxUltPoints,
 +          ultReady:
